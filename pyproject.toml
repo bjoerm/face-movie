@@ -10,7 +10,7 @@ version = "0.1"
 dependencies = ["dlib", "insightface", "numpy", "opencv-python", "pillow", "pydantic", "scikit-image", "tqdm"]
 
 [project.optional-dependencies]
-dev = ["black", "flake8", "isort", "pytest"]
+dev = ["pytest"]
 
 [tool.ruff]
 line-length = 200
