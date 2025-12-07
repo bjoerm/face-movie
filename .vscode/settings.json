@@ -1,0 +1,38 @@
+{
+  "[python]": {
+    "editor.formatOnSave": true,
+    "editor.codeActionsOnSave": {
+      "source.fixAll": "explicit",
+      "source.organizeImports": "explicit"
+    },
+    "editor.defaultFormatter": "charliermarsh.ruff"
+  }, 
+
+  "notebook.formatOnSave.enabled": true,
+  "notebook.codeActionsOnSave": {
+    "notebook.source.fixAll": "explicit",
+    "notebook.source.organizeImports": "explicit"
+  },
+  "ruff.configuration": "pyproject.toml",
+
+  "workbench.colorCustomizations": {
+      "activityBar.activeBackground": "#d8e09f",
+      "activityBar.background": "#d8e09f",
+      "activityBar.foreground": "#15202b",
+      "activityBar.inactiveForeground": "#15202b99",
+      "activityBarBadge.background": "#369ba9",
+      "activityBarBadge.foreground": "#e7e7e7",
+      "commandCenter.border": "#15202b99",
+      "sash.hoverBorder": "#d8e09f",
+      "statusBar.background": "#c9d478",
+      "statusBar.foreground": "#15202b",
+      "statusBarItem.hoverBackground": "#bac851",
+      "statusBarItem.remoteBackground": "#c9d478",
+      "statusBarItem.remoteForeground": "#15202b",
+      "titleBar.activeBackground": "#c9d478",
+      "titleBar.activeForeground": "#15202b",
+      "titleBar.inactiveBackground": "#c9d47899",
+      "titleBar.inactiveForeground": "#15202b99"
+  },
+  "peacock.color": "#c9d478"
+}

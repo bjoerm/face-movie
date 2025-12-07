@@ -7,17 +7,13 @@
 [project]
 name = "face-movie"
 version = "0.1"
-dependencies = ["numpy", "opencv-python", "pillow", "pydantic", "scikit-image", "tqdm"]
+dependencies = ["dlib", "insightface", "numpy", "opencv-python", "pillow", "pydantic", "scikit-image", "tqdm"]
 
 [project.optional-dependencies]
 dev = ["black", "flake8", "isort", "pytest"]
 
-[tool.black]
+[tool.ruff]
 line-length = 200
-
-[tool.isort]
-profile = "black"
-line_length = 200
 
 [tool.pytest.ini_options]
 pythonpath = ["src"]
