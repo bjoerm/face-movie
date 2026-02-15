@@ -1,15 +1,21 @@
+[paths]
+images_folder = "images"
+output_folder = "output"
 
 [check_images]
-persons_face_tag = "Jennifer Aniston"
+persons_face_tag = "People/Jennifer Aniston"
 
-minimum_face_resolution = (100, 100)
+minimum_face_resolution = [50, 50]
 requires_face_region_tag = true
 requires_date_tag = true
 requires_frontal_face = true
+check_blurriness = true
 
 [generate_video]
-target_resolution = (1920, 1080)
-duration_per_image = 0.5
-morph_frames = 10
+target_resolution = [1920, 1080]
+duration_per_image = 2
+morph_frames = 30
 fps = 30
-center_face_in_video = true
+align_face_in_video = true
+zoom_in_face = true
+crossface_or_facemorph = "crossface"
