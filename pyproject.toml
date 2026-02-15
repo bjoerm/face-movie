@@ -7,7 +7,7 @@
 [project]
 name = "face-movie"
 version = "0.1"
-dependencies = ["dlib", "insightface", "numpy", "opencv-python", "pillow", "pydantic", "scikit-image", "tqdm"]
+dependencies = ["dlib", "insightface", "moviepy", "numpy", "opencv-python", "pillow", "pydantic", "scikit-image", "tqdm"]
 
 [project.optional-dependencies]
 dev = ["pytest"]
