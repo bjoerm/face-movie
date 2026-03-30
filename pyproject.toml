@@ -1,9 +1,10 @@
 # How-to update requirements.txt:
 # 1. pip install uv
-# 2. uv pip compile pyproject.toml -o requirements.txt
-# 3. uv pip compile pyproject.toml --extra dev -o dev_requirements.txt
-# 4. uv pip sync requirements.txt dev_requirements.txt
-# 5. uv pip install -e .   # TODO Find a better way.
+# 2.:
+# uv sync --all-extras;
+# uv export --all-extras -o requirements.txt --no-hashes
+# 3. Maybe still required:
+# uv pip install -e .   # TODO Find a better way.
 
 [project]
 name = "face-movie"
@@ -11,7 +12,7 @@ version = "0.1"
 dependencies = ["dlib", "insightface", "moviepy", "numpy", "opencv-python", "pillow", "pydantic", "scikit-image", "tqdm"]
 
 [project.optional-dependencies]
-dev = ["pytest"]
+dev = ["pytest", "ruff"]
 
 [tool.ruff]
 line-length = 200

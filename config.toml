@@ -12,7 +12,7 @@ requires_frontal_face = true
 check_blurriness = true
 
 [generate_video]
-target_resolution = [1920, 1080]
+target_resolution = [800, 600]
 duration_per_image = 2
 morph_frames = 30
 fps = 30
