@@ -34,5 +34,10 @@
     "titleBar.inactiveBackground": "#c9d47899",
     "titleBar.inactiveForeground": "#15202b99"
   },
-  "peacock.color": "#c9d478"
+  "peacock.color": "#c9d478",
+  "python.testing.pytestArgs": [
+    "tests"
+  ],
+  "python.testing.unittestEnabled": false,
+  "python.testing.pytestEnabled": true
 }
