@@ -28,12 +28,12 @@ save_aligned_images = false # Ausgerichtete Einzelbilder zusätzlich als PNG-Dat
 save_debug_images = false # Kontrollbilder mit eingezeichneter digiKam-Region und Landmarks speichern.
 
 [quality]
-min_face_size_px = 120 # Mindestgröße (Breite und Höhe) der Gesichtsregion in Quellpixeln.
-max_upscale_factor = 1.25 # Max. Skalierungsfaktor vom Quell-Augenabstand zur Zielgröße (verhindert starkes Verpixeln).
+min_face_size_px = 75 # Mindestgröße (Breite und Höhe) der Gesichtsregion in Quellpixeln.
+max_upscale_factor = 1.5 # Max. Skalierungsfaktor vom Quell-Augenabstand zur Zielgröße (verhindert starkes Verpixeln).
 check_visibility = true # Prüft Plausibilität der Landmarks sowie zu starke Kopfneigung/-drehung.
 check_blur = false # Aktiviert eine zusätzliche Schärfeprüfung des Gesichts per Laplacian-Varianz. # TODO Das ist noch nicht ganz gut und funktioniert bei alten scanned Images nicht gut.
 skip_similar_images = true # Überspringt nahezu identische Fotos innerhalb von 24 Stunden anhand des Aufnahmedatums.
-max_images_per_same_year = 20 # Begrenzt die maximale Anzahl akzeptierter Fotos pro Aufnahmejahr. Für unbegrenzt auf "none" setzen oder Zeile auskommentieren.
+max_images_per_same_year = 10 # Begrenzt die maximale Anzahl akzeptierter Fotos pro Aufnahmejahr. Für unbegrenzt auf "none" setzen oder Zeile auskommentieren.
 max_images_per_same_year_rule = "equal" # Auswahlregel bei Jahreslimit: "equal" verteilt möglichst gleichmäßig auf die 4 Quartale (mit Ausgleich aus anderen Quartalen), "random" wählt zufällig.
 
 [metadata]
