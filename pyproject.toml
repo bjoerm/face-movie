@@ -2,17 +2,37 @@
 # 1. pip install uv
 # 2.:
 # uv sync --all-extras;
-# uv export --all-extras -o requirements.txt --no-hashes
-# 3. Maybe still required:
-# uv pip install -e .   # TODO Find a better way.
+# uv export --all-extras
+
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
 
 [project]
 name = "face-movie"
-version = "0.1"
-dependencies = ["dlib", "insightface", "moviepy", "numpy", "opencv-python", "pillow", "pydantic", "scikit-image", "tqdm"]
+version = "0.1.0"
+requires-python = ">=3.11"
+dependencies = [
+    "dlib",
+    "insightface",
+    "mediapipe",
+    "moviepy",
+    "numpy",
+    "opencv-python",
+    "pillow",
+    "pydantic",
+    "scikit-image",
+    "tqdm",
+]
+
+[project.scripts]
+face-movie = "face_movie.main:main"
 
 [project.optional-dependencies]
 dev = ["pytest", "ruff"]
+
+[tool.setuptools.packages.find]
+where = ["src"]
 
 [tool.ruff]
 line-length = 200

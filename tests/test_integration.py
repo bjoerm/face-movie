@@ -1,72 +1,79 @@
+"""End-to-end integration tests using the repository's sample images and config.toml."""
+
+from __future__ import annotations
+
 from pathlib import Path
 
+import cv2
 import pytest
+
 from face_movie.check_images.check_images import check_and_process_images
-from face_movie.generate_video.generate_video import create_face_movie
+from face_movie.generate_video.generate_video import compute_total_video_duration, create_face_movie
 from face_movie.main import load_config
-from face_movie.pydantic_models.pydantic_models import TaskCheckImages, TaskGenerateVideo
 from face_movie.read_images.read_images import read_images_from_folder
 
-# Define paths
-PROJECT_ROOT = Path(__file__).parent.parent
-CONFIG_PATH = PROJECT_ROOT.parent / "config.toml"
-IMAGES_DIR = PROJECT_ROOT.parent / "images"  # Assuming images exist there
-OUTPUT_DIR = PROJECT_ROOT.parent / "output"
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+CONFIG_PATH = PROJECT_ROOT / "config.toml"
+MODEL_PATH = PROJECT_ROOT / "models" / "face_landmarker.task"
 
 
-def test_full_pipeline(tmp_path):
+@pytest.mark.skipif(not MODEL_PATH.is_file(), reason="MediaPipe face_landmarker.task model not present")
+def test_end_to_end_pipeline_with_sample_images(tmp_path: Path):
     """
-    Test the full pipeline from config load to video generation.
-    Uses actual images folder but writes to tmp output.
+    Test full pipeline from config.toml -> digiKam XMP filtering -> MediaPipe landmarks -> QA -> MP4.
     """
-    # 1. Load Config
-    assert CONFIG_PATH.exists(), "Config file not found"
-    config = load_config(CONFIG_PATH)
+    assert CONFIG_PATH.exists(), "config.toml not found"
+    cfg = load_config(CONFIG_PATH)
 
-    # 2. Setup Task Objects
-    check_cfg = config.get("check_images", {})
-    gen_cfg = config.get("generate_video", {})
+    images_raw = read_images_from_folder(cfg.paths.input_dir, recursive=cfg.paths.recursive)
+    assert len(images_raw) > 0
 
-    task_check = TaskCheckImages(**check_cfg)
-    # Relax requirements for integration test with sample images
-    task_check.requires_face_region_tag = False
-    task_check.requires_date_tag = False
-    task_check.check_blurriness = False
+    result = check_and_process_images(images_raw, cfg)
 
-    task_gen = TaskGenerateVideo(**gen_cfg)
+    # With default strict QA (min_face_size_px=180, max_upscale_factor=1.25),
+    # 2009 and 2010 pass, while Matt LeBlanc & 'Without face regions' are excluded.
+    assert result.summary.person_matched == 7
+    assert result.summary.accepted >= 2
+    assert any(ex.reason_code == "person_not_found" for ex in result.excluded)
 
-    # 3. Read Images (Limit to a few for speed if needed, but we check if any exist)
-    # The user has images in the folder, so we expect some.
-    assert IMAGES_DIR.exists(), "Images directory not found"
-    images_raw = read_images_from_folder(IMAGES_DIR)
+    # Use smaller test resolution for fast CI video encoding while keeping timing defaults
+    cfg.video.width = 640
+    cfg.video.height = 360
+    cfg.alignment.save_aligned_images = True
+    cfg.alignment.aligned_images_dir = tmp_path / "aligned"
 
-    # Assert we found some images
-    assert len(images_raw) > 0, "No images found in images folder"
+    out_video = tmp_path / "face_movie_test.mp4"
+    produced = create_face_movie(result.accepted, cfg, output_path=out_video)
+    assert produced == out_video
+    assert out_video.is_file() and out_video.stat().st_size > 0
 
-    # 4. Check Images
-    # We might lose some images due to check criteria, but hope not all
-    # We can relax criteria for test if needed, but let's see.
-    images_refined = check_and_process_images(images_raw, task_check)
+    # Verify video properties via OpenCV
+    cap = cv2.VideoCapture(str(out_video))
+    try:
+        assert cap.isOpened()
+        width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+        height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+        fps = cap.get(cv2.CAP_PROP_FPS)
+        frame_count = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+    finally:
+        cap.release()
 
-    # Check if we have refined images.
-    # If 0, it might be due to strict metadata reqs.
-    # Current config: requires_date_tag=True, requires_face_region_tag=True
-    # Sample images likely don't have XMP regions.
-    # To pass the test with supplied sample images (wiki_...), we might need to Mock or relax config.
-    # But this is an integration test of the "created code" using "config.toml".
-    # If the provided config is strict and images fail, the test correctly reveals valid behavior (omission).
-    # However, we want to verify video generation too.
+    expected_duration = compute_total_video_duration(
+        len(result.accepted),
+        cfg.video.seconds_per_photo,
+        cfg.video.transition,
+        cfg.video.transition_seconds,
+    )
+    expected_frames = round(expected_duration * cfg.video.fps)
 
-    # If checking fails everything, we print log
-    if len(images_refined) == 0:
-        if Path("omitted_images.log").exists():
-            with open("omitted_images.log", "r") as f:
-                print(f.read())
-        pytest.fail("All images were omitted. Check omitted_images.log.")
+    assert width == 640
+    assert height == 360
+    assert abs(fps - cfg.video.fps) < 0.5
+    assert abs(frame_count - expected_frames) <= 2
 
-    # 5. Generate Video
-    output_video_path = tmp_path / "test_output.mp4"
-    create_face_movie(images_refined, task_gen, output_video_path)
+    # Check single-image & zero-image edge cases
+    assert create_face_movie([], cfg, output_path=tmp_path / "empty.mp4") is None
 
-    assert output_video_path.exists()
-    assert output_video_path.stat().st_size > 0
+    single_video = tmp_path / "single.mp4"
+    assert create_face_movie(result.accepted[:1], cfg, output_path=single_video) == single_video
+    assert single_video.is_file() and single_video.stat().st_size > 0

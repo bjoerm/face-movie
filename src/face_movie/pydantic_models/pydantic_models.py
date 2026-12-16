@@ -1,0 +1,152 @@
+"""Pydantic configuration and data models for face-movie."""
+
+from datetime import datetime
+from pathlib import Path
+from typing import Any, Literal
+
+from pydantic import BaseModel, ConfigDict, Field, field_validator
+
+
+class PathsConfig(BaseModel):
+    """Input and output path settings."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    input_dir: Path = Field(default=Path("./images"), description="Directory containing input photos.")
+    output_video: Path = Field(default=Path("./output/face_movie.mp4"), description="Target MP4 output file path.")
+    recursive: bool = Field(default=True, description="Whether to scan input_dir recursively.")
+
+
+class PersonConfig(BaseModel):
+    """Target person selection."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    name: str = Field(description="Exact person name as stored in digiKam face tags.")
+
+    @field_validator("name")
+    @classmethod
+    def validate_name(cls, v: str) -> str:
+        cleaned = " ".join(v.split())
+        if not cleaned:
+            raise ValueError("person.name must not be empty.")
+        return cleaned
+
+
+class VideoConfig(BaseModel):
+    """Output video encoding and timing configuration."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    width: int = Field(default=1920, gt=0, description="Output video width in pixels.")
+    height: int = Field(default=1080, gt=0, description="Output video height in pixels.")
+    fps: int = Field(default=30, gt=0, description="Output frames per second.")
+    seconds_per_photo: float = Field(default=1.0, gt=0.0, description="Full display duration per photo (excluding crossfade).")
+    transition: Literal["crossfade", "none"] = Field(default="crossfade", description="Transition type between photos.")
+    transition_seconds: float = Field(default=0.3, ge=0.0, description="Crossfade duration between consecutive photos.")
+    format: Literal["mp4"] = Field(default="mp4", description="Output container format.")
+    codec: str = Field(default="libx264", description="FFmpeg video codec.")
+
+
+class FramingConfig(BaseModel):
+    """Canvas framing and background fill configuration."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    mode: Literal["preserve", "face_crop"] = Field(default="preserve", description="Framing mode: 'preserve' keeps original photo; 'face_crop' zooms to 16:9 face crop.")
+    background: Literal["blurred", "black"] = Field(default="blurred", description="Background fill for uncovered canvas areas in 'preserve' mode.")
+
+
+class AlignmentConfig(BaseModel):
+    """Geometric alignment and debug output settings."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    face_margin: float = Field(default=0.25, ge=0.0, le=1.0, description="Margin around the face region/landmarks.")
+    save_aligned_images: bool = Field(default=False, description="Save aligned intermediate frames to disk.")
+    save_debug_images: bool = Field(default=False, description="Save region/landmark debug visualizations.")
+    aligned_images_dir: Path = Field(default=Path("./output/aligned"), description="Directory for aligned/debug images.")
+    landmark_model_path: Path = Field(default=Path("./models/face_landmarker.task"), description="Path to MediaPipe FaceLandmarker .task model.")
+
+
+class QualityConfig(BaseModel):
+    """Quality assurance thresholds and switches."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    min_face_size_px: int = Field(default=180, ge=1, description="Minimum face bounding box size (min(w, h)) in source pixels.")
+    max_upscale_factor: float = Field(default=1.25, gt=0.0, description="Maximum allowed upscaling factor from source face to target face size.")
+    check_visibility: bool = Field(default=True, description="Enable landmark plausibility, occlusion, and head pose checks.")
+    check_blur: bool = Field(default=False, description="Enable Laplacian blurriness check (disabled by default).")
+    blur_threshold: float = Field(default=80.0, gt=0.0, description="Minimum Laplacian variance on face crop when check_blur is true.")
+    max_yaw_ratio: float = Field(default=0.45, gt=0.0, le=1.0, description="Maximum allowed horizontal nose-to-eye-center asymmetry ratio.")
+    max_roll_deg: float = Field(default=35.0, gt=0.0, le=90.0, description="Maximum allowed head roll angle in degrees.")
+
+
+class MetadataConfig(BaseModel):
+    """Metadata reading and reporting settings."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    read_embedded_xmp: bool = Field(default=True, description="Read embedded XMP metadata from image files.")
+    read_xmp_sidecars: bool = Field(default=True, description="Read XMP sidecar files (.jpg.xmp / .xmp).")
+    save_report: bool = Field(default=True, description="Write a JSON processing report.")
+    report_path: Path = Field(default=Path("./output/report.json"), description="Path for the JSON processing report.")
+
+
+class FaceMovieConfig(BaseModel):
+    """Root TOML configuration model."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    paths: PathsConfig = Field(default_factory=PathsConfig)
+    person: PersonConfig
+    video: VideoConfig = Field(default_factory=VideoConfig)
+    framing: FramingConfig = Field(default_factory=FramingConfig)
+    alignment: AlignmentConfig = Field(default_factory=AlignmentConfig)
+    quality: QualityConfig = Field(default_factory=QualityConfig)
+    metadata: MetadataConfig = Field(default_factory=MetadataConfig)
+
+
+class FaceRegion(BaseModel):
+    """Detected or parsed face region in upright pixel coordinates."""
+
+    person_name: str
+    x: int
+    y: int
+    width: int
+    height: int
+    source: Literal["xmp_sidecar_mwg", "xmp_sidecar_mp", "xmp_embedded_mwg", "xmp_embedded_mp"]
+
+
+class ImageRaw(BaseModel):
+    """Raw image file reference and bytes."""
+
+    path: Path
+    image: bytes
+
+
+class ImageRefined(BaseModel):
+    """Validated and metadata-enriched image ready for alignment and rendering."""
+
+    path: Path
+    image: bytes
+    image_resolution: tuple[int, int]
+    face_region: tuple[int, int, int, int]  # (x, y, width, height) in upright pixels
+    face_resolution: tuple[int, int]
+    person_name: str
+    region_source: str
+    creation_date: datetime | None = None
+    date_source: str = "filename_fallback"
+    exif_orientation: int = 1
+    landmarks: dict[str, tuple[float, float]] | None = None
+    qa_details: dict[str, Any] = Field(default_factory=dict)
+
+
+class ExcludedImage(BaseModel):
+    """Record of an excluded image with machine-readable reason."""
+
+    path: Path
+    reason_code: str
+    reason_message: str
+    details: dict[str, Any] = Field(default_factory=dict)

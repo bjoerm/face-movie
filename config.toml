@@ -1,21 +1,38 @@
 [paths]
-images_folder = "images"
-output_folder = "output"
+input_dir = "./images"
+output_video = "./output/face_movie.mp4"
+recursive = true
 
-[check_images]
-persons_face_tag = "People/Jennifer Aniston"
+[person]
+name = "Jennifer Aniston"
 
-minimum_face_resolution = [50, 50]
-requires_face_region_tag = true
-requires_date_tag = true
-requires_frontal_face = true
-check_blurriness = true
-
-[generate_video]
-target_resolution = [800, 600]
-duration_per_image = 2
-morph_frames = 30
+[video]
+width = 1024
+height = 768
 fps = 30
-align_face_in_video = true
-zoom_in_face = true
-crossface_or_facemorph = "crossface"
+seconds_per_photo = 1.0
+transition = "crossfade"
+transition_seconds = 0.3
+format = "mp4"
+codec = "libx264"
+
+[framing]
+# "preserve": Originalfoto soweit wie möglich erhalten, freie Flächen unscharf auffüllen.
+# "face_crop": enger, auf das Zielgesicht zentrierter 16:9-Ausschnitt.
+mode = "preserve"
+background = "blurred"
+
+[alignment]
+face_margin = 0.25
+save_aligned_images = false
+save_debug_images = false
+
+[quality]
+min_face_size_px = 120
+max_upscale_factor = 1.25
+check_visibility = true
+check_blur = false
+
+[metadata]
+read_embedded_xmp = true
+read_xmp_sidecars = true
