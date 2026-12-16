@@ -85,7 +85,7 @@ def test_visibility_and_qa_switches(tmp_path: Path):
         def detect_in_region(self, image_rgb, face_region, pad_ratio=0.35):
             return self.res
 
-    img_bytes = _make_jpeg_bytes(size=(1000, 500), xmp_xml=SAMPLE_MWG_XMP)
+    img_bytes = _make_jpeg_bytes(size=(1000, 500), xmp_xml=SAMPLE_MWG_XMP, dto="2020:01:01 12:00:00")
     img_path = tmp_path / "p.jpg"
     img_path.write_bytes(img_bytes)
 
@@ -115,8 +115,149 @@ def test_visibility_and_qa_switches(tmp_path: Path):
 
     # With check_visibility=False -> not excluded by visibility
     cfg_no_vis = cfg.model_copy(update={"quality": cfg.quality.model_copy(update={"check_visibility": False})})
-    res_skip = check_and_process_images([ImageRaw(path=img_path, image=img_bytes)], cfg_no_vis, landmark_detector=_FixedDetector(inverted))
+    res_skip = check_and_process_images([ImageRaw(path=img_path, image=img_bytes)], cfg_no_vis, landmark_detector=_FixedDetector(inverted), show_progress=False)
     assert len(res_skip.accepted) == 1
+
+
+def test_missing_timestamp_data_excluded(tmp_path: Path):
+    class _GoodDetector:
+        def detect_in_region(self, image_rgb, face_region, pad_ratio=0.35):
+            return FaceLandmarksResult(
+                left_eye=(440.0, 220.0),
+                right_eye=(560.0, 220.0),
+                nose_tip=(500.0, 280.0),
+                mouth_left=(470.0, 330.0),
+                mouth_right=(530.0, 330.0),
+                mouth_center=(500.0, 330.0),
+                inter_ocular_px=120.0,
+                roll_deg=0.0,
+                yaw_ratio=0.0,
+                inside_region_ratio=1.0,
+            )
+
+    img_bytes = _make_jpeg_bytes(size=(1000, 500), xmp_xml=SAMPLE_MWG_XMP)  # no timestamp
+    img_path = tmp_path / "no_date.jpg"
+    img_path.write_bytes(img_bytes)
+
+    cfg = FaceMovieConfig(
+        person=PersonConfig(name="Max Mustermann"),
+        quality=QualityConfig(min_face_size_px=100, max_upscale_factor=1.25),
+    )
+    res = check_and_process_images([ImageRaw(path=img_path, image=img_bytes)], cfg, landmark_detector=_GoodDetector(), show_progress=False)
+    assert len(res.accepted) == 0
+    assert res.summary.missing_date_count == 1
+    assert res.excluded[0].reason_code == "missing_timestamp_data"
+
+
+def test_skip_similar_images_within_24h(tmp_path: Path):
+    import io
+    from PIL import Image
+
+    class _GoodDetector:
+        def detect_in_region(self, image_rgb, face_region, pad_ratio=0.35):
+            return FaceLandmarksResult(
+                left_eye=(440.0, 220.0),
+                right_eye=(560.0, 220.0),
+                nose_tip=(500.0, 280.0),
+                mouth_left=(470.0, 330.0),
+                mouth_right=(530.0, 330.0),
+                mouth_center=(500.0, 330.0),
+                inter_ocular_px=120.0,
+                roll_deg=0.0,
+                yaw_ratio=0.0,
+                inside_region_ratio=1.0,
+            )
+
+    def _textured_jpeg(pattern: str, dto: str) -> bytes:
+        arr = np.zeros((500, 1000, 3), dtype=np.uint8)
+        if pattern == "gradient":
+            arr[:, :, 0] = np.linspace(0, 255, 1000, dtype=np.uint8)[None, :]
+            arr[:, :, 1] = np.linspace(0, 200, 500, dtype=np.uint8)[:, None]
+        else:
+            arr[:, :, 2] = np.linspace(255, 0, 1000, dtype=np.uint8)[None, :]
+            arr[100:400, 300:700, 1] = 220
+        pil = Image.fromarray(arr)
+        exif = Image.Exif()
+        exif[306] = dto
+        buf = io.BytesIO()
+        pil.save(buf, format="JPEG", exif=exif.tobytes())
+        raw = buf.getvalue()
+        xmp_payload = b"http://ns.adobe.com/xap/1.0/\x00" + SAMPLE_MWG_XMP.encode("utf-8")
+        app1 = b"\xff\xe1" + (len(xmp_payload) + 2).to_bytes(2, "big") + xmp_payload
+        return raw[:2] + app1 + raw[2:]
+
+    b1 = _textured_jpeg("gradient", "2022:06:01 10:00:00")
+    b2 = _textured_jpeg("gradient", "2022:06:01 12:00:00")  # same scene, 2h later -> skip
+    b3 = _textured_jpeg("gradient", "2022:06:02 11:00:00")  # same scene, 25h after b1 -> keep!
+    b4 = _textured_jpeg("distinct", "2022:06:01 11:00:00")  # different scene, 1h later -> keep!
+
+    imgs = []
+    for name, data in [("1.jpg", b1), ("2.jpg", b2), ("3.jpg", b3), ("4.jpg", b4)]:
+        p = tmp_path / name
+        p.write_bytes(data)
+        imgs.append(ImageRaw(path=p, image=data))
+
+    cfg = FaceMovieConfig(
+        person=PersonConfig(name="Max Mustermann"),
+        quality=QualityConfig(min_face_size_px=100, max_upscale_factor=1.25, skip_similar_images=True),
+    )
+    res = check_and_process_images(imgs, cfg, landmark_detector=_GoodDetector(), show_progress=False)
+    assert [x.path.name for x in res.accepted] == ["1.jpg", "3.jpg", "4.jpg"]
+    assert [e.reason_code for e in res.excluded] == ["similar_image"]
+
+    cfg_off = cfg.model_copy(update={"quality": cfg.quality.model_copy(update={"skip_similar_images": False})})
+    res_off = check_and_process_images(imgs, cfg_off, landmark_detector=_GoodDetector(), show_progress=False)
+    assert len(res_off.accepted) == 4
+
+
+def test_max_images_per_same_year_equal_and_random(tmp_path: Path):
+    from face_movie.check_images.check_images import apply_yearly_limit
+
+    def _make_refined(name: str, dt: datetime) -> ImageRefined:
+        p = tmp_path / name
+        return ImageRefined(
+            path=p,
+            image=b"x",
+            image_resolution=(100, 100),
+            face_region=(0, 0, 50, 50),
+            face_resolution=(50, 50),
+            person_name="Test",
+            region_source="embedded_mwg",
+            creation_date=dt,
+        )
+
+    # Q1: 1 img, Q2: 0 imgs, Q3: 5 imgs, Q4: 5 imgs -> total 11 in 2021, plus 1 in 2022
+    imgs_2021 = (
+        [_make_refined("q1_0.jpg", datetime(2021, 2, 1))]
+        + [_make_refined(f"q3_{i}.jpg", datetime(2021, 7, 1 + i)) for i in range(5)]
+        + [_make_refined(f"q4_{i}.jpg", datetime(2021, 10, 1 + i)) for i in range(5)]
+    )
+    img_2022 = _make_refined("2022_0.jpg", datetime(2022, 5, 1))
+    all_imgs = imgs_2021 + [img_2022]
+
+    kept_eq, ex_eq = apply_yearly_limit(all_imgs, limit=8, rule="equal")
+    kept_2021 = [x for x in kept_eq if x.creation_date.year == 2021]
+    assert len(kept_2021) == 8
+    assert any(x.path.name == "2022_0.jpg" for x in kept_eq)
+    assert any(x.path.name == "q1_0.jpg" for x in kept_2021)
+    assert len(ex_eq) == 3
+    assert all(e.reason_code == "max_images_per_same_year_reached" for e in ex_eq)
+
+    kept_rnd, ex_rnd = apply_yearly_limit(all_imgs, limit=6, rule="random")
+    assert len([x for x in kept_rnd if x.creation_date.year == 2021]) == 6
+    assert len(ex_rnd) == 5
+    assert all(e.reason_code == "max_images_per_same_year_reached" for e in ex_rnd)
+
+
+def test_max_images_per_same_year_none_in_toml(tmp_path: Path):
+    toml_file = tmp_path / "cfg.toml"
+    toml_file.write_text(
+        '[person]\nname = "Test"\n[quality]\nmax_images_per_same_year = "none"\nmax_images_per_same_year_rule = "random"\n',
+        encoding="utf-8",
+    )
+    cfg = load_config(toml_file)
+    assert cfg.quality.max_images_per_same_year is None
+    assert cfg.quality.max_images_per_same_year_rule == "random"
 
 
 def test_corrupted_image_handled(tmp_path: Path):

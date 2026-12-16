@@ -4,13 +4,17 @@ from __future__ import annotations
 
 import io
 import logging
-from collections import Counter
+import random
+from collections import Counter, defaultdict
 from dataclasses import dataclass
-from typing import List
+from datetime import datetime
+from pathlib import Path
+from typing import List, Literal
 
 import cv2
 import numpy as np
 from PIL import Image, ImageOps
+from tqdm import tqdm
 
 from face_movie.check_images.landmarks import FaceLandmarksResult, LandmarkDetector
 from face_movie.generate_video.framing import compute_reference_eye_distance
@@ -77,6 +81,28 @@ def compute_face_blur_score(rgb_image: np.ndarray, face_region: tuple[int, int, 
     return float(cv2.Laplacian(gray, cv2.CV_64F).var())
 
 
+def compute_image_fingerprint(rgb_image: np.ndarray, size: int = 32) -> np.ndarray:
+    """Compute a zero-mean L2-normalized grayscale thumbnail vector for near-duplicate detection."""
+    gray = cv2.cvtColor(rgb_image, cv2.COLOR_RGB2GRAY)
+    thumb = cv2.resize(gray, (size, size), interpolation=cv2.INTER_AREA).astype(np.float32).ravel()
+    thumb -= float(thumb.mean())
+    norm = float(np.linalg.norm(thumb))
+    if norm > 1e-6:
+        thumb /= norm
+    return thumb
+
+
+def compute_fingerprint_similarity(fp_a: np.ndarray, fp_b: np.ndarray) -> float:
+    """Cosine similarity in [-1, 1] between two image fingerprints."""
+    norm_a = float(np.linalg.norm(fp_a))
+    norm_b = float(np.linalg.norm(fp_b))
+    if norm_a <= 1e-6 and norm_b <= 1e-6:
+        return 1.0
+    if norm_a <= 1e-6 or norm_b <= 1e-6:
+        return 0.0
+    return float(np.dot(fp_a, fp_b))
+
+
 def evaluate_visibility(lm: FaceLandmarksResult, max_roll_deg: float, max_yaw_ratio: float) -> tuple[bool, str]:
     """
     Check landmark plausibility, head roll/yaw, and basic occlusion/orientation.
@@ -102,6 +128,7 @@ def check_and_process_images(
     images: List[ImageRaw],
     config: FaceMovieConfig,
     landmark_detector: LandmarkDetector | None = None,
+    show_progress: bool = True,
 ) -> CheckResult:
     """
     Filter images by digiKam face tags, extract landmarks within the target person's region,
@@ -116,6 +143,7 @@ def check_and_process_images(
 
     accepted: List[ImageRefined] = []
     excluded: List[ExcludedImage] = []
+    accepted_fingerprints: List[tuple[datetime, np.ndarray, Path]] = []
     person_matched = 0
     missing_date_count = 0
 
@@ -125,7 +153,7 @@ def check_and_process_images(
         own_detector = True
 
     try:
-        for img_raw in images:
+        for img_raw in tqdm(images, desc="Checking images", unit="img", disable=not show_progress):
             # 1. Decode & EXIF orient
             try:
                 rgb, raw_size, upright_size, orientation, pil_orig = decode_upright_rgb(img_raw.image)
@@ -184,7 +212,21 @@ def check_and_process_images(
 
             fx, fy, fw, fh = pixel_box
 
-            # 3. QA: Minimum source face size
+            # 3. Extract creation date (EXIF primary, XMP fallback, never mtime)
+            embedded_xmp = extract_embedded_xmp(img_raw.image) if config.metadata.read_embedded_xmp else None
+            creation_date, date_source = extract_creation_date(pil_orig, embedded_xmp)
+            if creation_date is None:
+                missing_date_count += 1
+                excluded.append(
+                    ExcludedImage(
+                        path=img_raw.path,
+                        reason_code="missing_timestamp_data",
+                        reason_message="Image lacks EXIF or XMP creation timestamp.",
+                    )
+                )
+                continue
+
+            # 4. QA: Minimum source face size
             if min(fw, fh) < config.quality.min_face_size_px:
                 excluded.append(
                     ExcludedImage(
@@ -255,11 +297,38 @@ def check_and_process_images(
                 )
                 continue
 
-            # 8. Extract creation date (EXIF primary, XMP fallback, never mtime)
-            embedded_xmp = extract_embedded_xmp(img_raw.image) if config.metadata.read_embedded_xmp else None
-            creation_date, date_source = extract_creation_date(pil_orig, embedded_xmp)
-            if creation_date is None:
-                missing_date_count += 1
+            # 8. QA: Skip near-duplicate images within 24 hours of capture timestamp
+            if config.quality.skip_similar_images:
+                fp = compute_image_fingerprint(rgb)
+                duplicate_match: tuple[Path, float, float] | None = None
+                for acc_dt, acc_fp, acc_path in accepted_fingerprints:
+                    dt_diff_sec = abs((creation_date - acc_dt).total_seconds())
+                    if dt_diff_sec <= 86400.0:
+                        sim = compute_fingerprint_similarity(fp, acc_fp)
+                        if sim >= config.quality.similarity_threshold:
+                            duplicate_match = (acc_path, sim, dt_diff_sec)
+                            break
+
+                if duplicate_match is not None:
+                    dup_path, sim, dt_diff_sec = duplicate_match
+                    excluded.append(
+                        ExcludedImage(
+                            path=img_raw.path,
+                            reason_code="similar_image",
+                            reason_message=(
+                                f"Image is too similar ({sim:.3f}) to '{dup_path.name}' "
+                                f"taken {dt_diff_sec / 3600.0:.1f}h apart."
+                            ),
+                            details={
+                                "similar_to": str(dup_path),
+                                "similarity": round(sim, 4),
+                                "time_diff_hours": round(dt_diff_sec / 3600.0, 2),
+                            },
+                        )
+                    )
+                    continue
+
+                accepted_fingerprints.append((creation_date, fp, img_raw.path))
 
             accepted.append(
                 ImageRefined(
@@ -287,6 +356,14 @@ def check_and_process_images(
         if own_detector:
             landmark_detector.close()
 
+    if config.quality.max_images_per_same_year is not None:
+        accepted, year_excluded = apply_yearly_limit(
+            accepted,
+            limit=config.quality.max_images_per_same_year,
+            rule=config.quality.max_images_per_same_year_rule,
+        )
+        excluded.extend(year_excluded)
+
     reason_counts = dict(Counter(e.reason_code for e in excluded))
     summary = CheckSummary(
         total_found=len(images),
@@ -296,3 +373,88 @@ def check_and_process_images(
         missing_date_count=missing_date_count,
     )
     return CheckResult(accepted=accepted, excluded=excluded, summary=summary)
+
+
+def apply_yearly_limit(
+    accepted: List[ImageRefined],
+    limit: int,
+    rule: Literal["equal", "random"] = "equal",
+) -> tuple[List[ImageRefined], List[ExcludedImage]]:
+    """
+    Limit the number of accepted images per capture year after all other QA filters.
+    - 'equal': distributes the quota evenly across the 4 quarters (Q1-Q4), redistributing
+      unused slots from sparser quarters to fuller quarters.
+    - 'random': samples up to 'limit' images randomly from that year.
+    """
+    by_year: dict[int, List[ImageRefined]] = defaultdict(list)
+    no_year: List[ImageRefined] = []
+    for img in accepted:
+        if img.creation_date is None:
+            no_year.append(img)
+        else:
+            by_year[img.creation_date.year].append(img)
+
+    kept: List[ImageRefined] = list(no_year)
+    excluded: List[ExcludedImage] = []
+
+    for year in sorted(by_year):
+        year_imgs = by_year[year]
+        if len(year_imgs) <= limit:
+            kept.extend(year_imgs)
+            continue
+
+        if rule == "random":
+            selected_set = set(random.sample(range(len(year_imgs)), limit))
+            selected_imgs = [img for idx, img in enumerate(year_imgs) if idx in selected_set]
+        else:
+            # Sort chronologically within the year and bucket into Q1..Q4
+            sorted_year = sorted(year_imgs, key=lambda i: (i.creation_date, str(i.path).lower()))
+            quarters: list[list[ImageRefined]] = [[], [], [], []]
+            for img in sorted_year:
+                assert img.creation_date is not None
+                q_idx = (img.creation_date.month - 1) // 3
+                quarters[q_idx].append(img)
+
+            # Round-robin allocation across quarters so sparse quarters are compensated by fuller ones
+            quotas = [0, 0, 0, 0]
+            remaining = limit
+            while remaining > 0:
+                progressed = False
+                for q_idx in range(4):
+                    if remaining == 0:
+                        break
+                    if quotas[q_idx] < len(quarters[q_idx]):
+                        quotas[q_idx] += 1
+                        remaining -= 1
+                        progressed = True
+                if not progressed:
+                    break
+
+            selected_imgs = []
+            for q_idx in range(4):
+                q_list = quarters[q_idx]
+                q_quota = quotas[q_idx]
+                if q_quota <= 0:
+                    continue
+                if q_quota >= len(q_list):
+                    selected_imgs.extend(q_list)
+                else:
+                    # Pick evenly spaced indices across the quarter
+                    indices = [int(round(i)) for i in np.linspace(0, len(q_list) - 1, q_quota)]
+                    selected_imgs.extend(q_list[i] for i in indices)
+
+        selected_paths = {img.path for img in selected_imgs}
+        for img in year_imgs:
+            if img.path in selected_paths:
+                kept.append(img)
+            else:
+                excluded.append(
+                    ExcludedImage(
+                        path=img.path,
+                        reason_code="max_images_per_same_year_reached",
+                        reason_message=f"Year {year} exceeded max_images_per_same_year={limit} (rule={rule}).",
+                        details={"year": year, "limit": limit, "rule": rule, "year_total": len(year_imgs)},
+                    )
+                )
+
+    return kept, excluded

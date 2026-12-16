@@ -3,12 +3,14 @@
 from pathlib import Path
 from typing import List
 
+from tqdm import tqdm
+
 from face_movie.pydantic_models.pydantic_models import ImageRaw
 
 SUPPORTED_EXTENSIONS = {".jpg", ".jpeg", ".png", ".bmp", ".tiff", ".webp"}
 
 
-def read_images_from_folder(images_folder: Path, recursive: bool = True) -> List[ImageRaw]:
+def read_images_from_folder(images_folder: Path, recursive: bool = True, show_progress: bool = True) -> List[ImageRaw]:
     """
     Read supported image files from the specified folder without modifying them.
     """
@@ -24,12 +26,12 @@ def read_images_from_folder(images_folder: Path, recursive: bool = True) -> List
     )
 
     images: List[ImageRaw] = []
-    for file_path in file_paths:
+    for file_path in tqdm(file_paths, desc="Reading images", unit="img", disable=not show_progress):
         try:
             image_bytes = file_path.read_bytes()
             images.append(ImageRaw(path=file_path, image=image_bytes))
         except OSError as exc:
-            print(f"Error reading image {file_path}: {exc}")
+            tqdm.write(f"Error reading image {file_path}: {exc}")
             continue
 
     return images

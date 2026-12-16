@@ -1,4 +1,4 @@
-"""End-to-end integration tests using the repository's sample images and config.toml."""
+"""End-to-end integration tests using the sample images in tests/sample_images/."""
 
 from __future__ import annotations
 
@@ -8,33 +8,53 @@ import cv2
 import pytest
 
 from face_movie.check_images.check_images import check_and_process_images
-from face_movie.generate_video.generate_video import compute_total_video_duration, create_face_movie
-from face_movie.main import load_config
+from face_movie.check_images.landmarks import LandmarkDetector
+from face_movie.generate_video.generate_video import (
+    compute_total_video_duration,
+    create_face_movie,
+    sort_images_chronologically,
+)
+from face_movie.pydantic_models.pydantic_models import FaceMovieConfig, PathsConfig, PersonConfig, QualityConfig
 from face_movie.read_images.read_images import read_images_from_folder
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
-CONFIG_PATH = PROJECT_ROOT / "config.toml"
+SAMPLE_IMAGES_DIR = Path(__file__).resolve().parent / "sample_images"
 MODEL_PATH = PROJECT_ROOT / "models" / "face_landmarker.task"
 
 
-@pytest.mark.skipif(not MODEL_PATH.is_file(), reason="MediaPipe face_landmarker.task model not present")
-def test_end_to_end_pipeline_with_sample_images(tmp_path: Path):
+@pytest.fixture(scope="module")
+def sample_landmark_detector():
+    if not MODEL_PATH.is_file():
+        pytest.skip("MediaPipe face_landmarker.task model not present")
+    with LandmarkDetector(MODEL_PATH) as detector:
+        yield detector
+
+
+def test_end_to_end_pipeline_with_sample_images(tmp_path: Path, sample_landmark_detector: LandmarkDetector):
     """
-    Test full pipeline from config.toml -> digiKam XMP filtering -> MediaPipe landmarks -> QA -> MP4.
+    Test full pipeline on the 9 sample images in tests/sample_images/ for 'Jennifer Aniston'
+    with strict default QA thresholds.
     """
-    assert CONFIG_PATH.exists(), "config.toml not found"
-    cfg = load_config(CONFIG_PATH)
+    assert SAMPLE_IMAGES_DIR.exists(), "tests/sample_images directory not found"
+    cfg = FaceMovieConfig(
+        paths=PathsConfig(input_dir=SAMPLE_IMAGES_DIR, output_video=tmp_path / "face_movie_test.mp4", recursive=False),
+        person=PersonConfig(name="Jennifer Aniston"),
+    )
+    cfg.alignment.landmark_model_path = MODEL_PATH
 
-    images_raw = read_images_from_folder(cfg.paths.input_dir, recursive=cfg.paths.recursive)
-    assert len(images_raw) > 0
+    images_raw = read_images_from_folder(cfg.paths.input_dir, recursive=False, show_progress=False)
+    assert len(images_raw) == 11
 
-    result = check_and_process_images(images_raw, cfg)
+    result = check_and_process_images(images_raw, cfg, landmark_detector=sample_landmark_detector, show_progress=False)
 
-    # With default strict QA (min_face_size_px=180, max_upscale_factor=1.25),
-    # 2009 and 2010 pass, while Matt LeBlanc & 'Without face regions' are excluded.
+    # 7 Jennifer Aniston images match; 2 Matt LeBlanc + 2 without-face-region images -> person_not_found
     assert result.summary.person_matched == 7
-    assert result.summary.accepted >= 2
-    assert any(ex.reason_code == "person_not_found" for ex in result.excluded)
+    assert result.summary.accepted == 2
+    assert result.summary.excluded_by_reason == {
+        "face_too_small": 2,
+        "person_not_found": 4,
+        "upscale_exceeded": 3,
+    }
 
     # Use smaller test resolution for fast CI video encoding while keeping timing defaults
     cfg.video.width = 640
@@ -77,3 +97,33 @@ def test_end_to_end_pipeline_with_sample_images(tmp_path: Path):
     single_video = tmp_path / "single.mp4"
     assert create_face_movie(result.accepted[:1], cfg, output_path=single_video) == single_video
     assert single_video.is_file() and single_video.stat().st_size > 0
+
+
+def test_jennifer_aniston_all_seven_images_chronological(tmp_path: Path, sample_landmark_detector: LandmarkDetector):
+    """
+    With relaxed resolution/upscale thresholds, all 7 Jennifer Aniston sample images
+    (including multi-person photos) are accepted, sorted 2008..2013, and rendered.
+    """
+    cfg = FaceMovieConfig(
+        paths=PathsConfig(input_dir=SAMPLE_IMAGES_DIR, output_video=tmp_path / "ja_all.mp4", recursive=False),
+        person=PersonConfig(name="Jennifer Aniston"),
+        quality=QualityConfig(min_face_size_px=100, max_upscale_factor=3.0),
+    )
+    cfg.alignment.landmark_model_path = MODEL_PATH
+    cfg.video.width = 640
+    cfg.video.height = 360
+
+    images_raw = read_images_from_folder(cfg.paths.input_dir, recursive=False, show_progress=False)
+    result = check_and_process_images(images_raw, cfg, landmark_detector=sample_landmark_detector, show_progress=False)
+
+    assert result.summary.accepted == 7
+    assert result.summary.excluded_by_reason == {"person_not_found": 4}
+    excluded_names = {ex.path.name for ex in result.excluded}
+    assert "wiki_jennifer_aniston_2008_without_face_region.jpg" in excluded_names
+    assert "wiki_jennifer_aniston_2011_two_persons_without_face_region.jpg" in excluded_names
+
+    ordered = sort_images_chronologically(result.accepted)
+    assert [img.creation_date.year for img in ordered] == [2008, 2009, 2010, 2011, 2011, 2012, 2013]
+
+    out_video = create_face_movie(ordered, cfg)
+    assert out_video is not None and out_video.is_file() and out_video.stat().st_size > 0

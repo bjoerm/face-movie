@@ -12,9 +12,21 @@ class PathsConfig(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    input_dir: Path = Field(default=Path("./images"), description="Directory containing input photos.")
+    input_source: Literal["folder", "digikam_db"] = Field(default="folder", description="Source mode: 'folder' reads input_dir; 'digikam_db' queries digikam4.db.")
+    input_dir: Path = Field(default=Path("./input"), description="Directory containing input photos.")
+    digikam_db_path: Path | None = Field(default=None, description="Path to digiKam SQLite database (e.g. C:/digikam/digikam4.db), or None.")
+    digikam_album_root: Path | None = Field(default=None, description="Optional override for the digiKam album root directory.")
     output_video: Path = Field(default=Path("./output/face_movie.mp4"), description="Target MP4 output file path.")
     recursive: bool = Field(default=True, description="Whether to scan input_dir recursively.")
+
+    @field_validator("digikam_db_path", "digikam_album_root", mode="before")
+    @classmethod
+    def validate_optional_path(cls, v: Any) -> Any:
+        if v is None:
+            return None
+        if isinstance(v, str) and v.strip().lower() in {"none", "null", ""}:
+            return None
+        return v
 
 
 class PersonConfig(BaseModel):
@@ -81,6 +93,19 @@ class QualityConfig(BaseModel):
     blur_threshold: float = Field(default=80.0, gt=0.0, description="Minimum Laplacian variance on face crop when check_blur is true.")
     max_yaw_ratio: float = Field(default=0.45, gt=0.0, le=1.0, description="Maximum allowed horizontal nose-to-eye-center asymmetry ratio.")
     max_roll_deg: float = Field(default=35.0, gt=0.0, le=90.0, description="Maximum allowed head roll angle in degrees.")
+    skip_similar_images: bool = Field(default=True, description="Skip near-duplicate images taken within 24 hours of an already accepted image.")
+    similarity_threshold: float = Field(default=0.95, ge=0.0, le=1.0, description="Minimum normalized 32x32 grayscale correlation to treat two images within 24h as duplicates.")
+    max_images_per_same_year: int | None = Field(default=100, ge=1, description="Maximum number of accepted images per capture year, or None for unlimited.")
+    max_images_per_same_year_rule: Literal["equal", "random"] = Field(default="equal", description="Selection strategy when a year exceeds max_images_per_same_year: 'equal' across 4 quarters or 'random'.")
+
+    @field_validator("max_images_per_same_year", mode="before")
+    @classmethod
+    def validate_max_images_per_same_year(cls, v: Any) -> int | None:
+        if v is None:
+            return None
+        if isinstance(v, str) and v.strip().lower() in {"none", "null", ""}:
+            return None
+        return v
 
 
 class MetadataConfig(BaseModel):
@@ -124,6 +149,9 @@ class ImageRaw(BaseModel):
 
     path: Path
     image: bytes
+    db_face_region: tuple[int, int, int, int] | None = None
+    db_ambiguous_region: bool = False
+    db_creation_date: datetime | None = None
 
 
 class ImageRefined(BaseModel):
