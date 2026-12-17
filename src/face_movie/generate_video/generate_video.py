@@ -1,0 +1,136 @@
+"""MVP video generation with chronological sorting and crossfade transitions."""
+
+from __future__ import annotations
+
+from datetime import datetime
+from pathlib import Path
+from typing import List
+
+import cv2
+import numpy as np
+from moviepy import VideoClip
+
+from face_movie.check_images.check_images import decode_upright_rgb
+from face_movie.generate_video.framing import render_aligned_frame, render_debug_overlay
+from face_movie.pydantic_models.pydantic_models import FaceMovieConfig, ImageRefined
+
+
+def sort_images_chronologically(images: List[ImageRefined]) -> List[ImageRefined]:
+    """
+    Sort images chronologically by creation_date, using filename as a reproducible fallback
+    for images without a creation_date.
+    """
+    return sorted(
+        images,
+        key=lambda img: (
+            0 if img.creation_date is not None else 1,
+            img.creation_date if img.creation_date is not None else datetime.max,
+            img.path.name.lower(),
+            str(img.path).lower(),
+        ),
+    )
+
+
+def compute_total_video_duration(
+    num_images: int,
+    seconds_per_photo: float,
+    transition: str,
+    transition_seconds: float,
+) -> float:
+    """
+    Compute total video duration where seconds_per_photo is the full display time per photo
+    and transition_seconds is added between consecutive photos.
+    """
+    if num_images <= 0:
+        return 0.0
+    if num_images == 1 or transition != "crossfade" or transition_seconds <= 0.0:
+        return num_images * seconds_per_photo
+    return num_images * seconds_per_photo + (num_images - 1) * transition_seconds
+
+
+def create_face_movie(images: List[ImageRefined], config: FaceMovieConfig, output_path: Path | None = None) -> Path | None:
+    """
+    Align accepted images and render an MP4 video with chronological sorting and crossfades.
+    Returns the output path if a video was created, or None if no images were provided.
+    """
+    if not images:
+        print("No accepted images to generate video.")
+        return None
+
+    target_output = output_path or config.paths.output_video
+    sorted_images = sort_images_chronologically(images)
+
+    tw = config.video.width
+    th = config.video.height
+    aligned_frames: List[np.ndarray] = []
+
+    save_aligned = config.alignment.save_aligned_images
+    save_debug = config.alignment.save_debug_images
+    if save_aligned or save_debug:
+        config.alignment.aligned_images_dir.mkdir(parents=True, exist_ok=True)
+    if save_debug:
+        (config.alignment.aligned_images_dir / "debug").mkdir(parents=True, exist_ok=True)
+
+    for idx, img in enumerate(sorted_images):
+        rgb, _, _, _, _ = decode_upright_rgb(img.image)
+        if not img.landmarks:
+            raise ValueError(f"Missing landmarks for accepted image: {img.path}")
+
+        frame = render_aligned_frame(
+            rgb,
+            img.landmarks,
+            target_width=tw,
+            target_height=th,
+            mode=config.framing.mode,
+            background=config.framing.background,
+            face_margin=config.alignment.face_margin,
+        )
+        aligned_frames.append(frame)
+
+        if save_aligned:
+            out_img = config.alignment.aligned_images_dir / f"{idx:04d}_{img.path.stem}.png"
+            cv2.imwrite(str(out_img), cv2.cvtColor(frame, cv2.COLOR_RGB2BGR))
+
+        if save_debug:
+            dbg = render_debug_overlay(rgb, img.face_region, img.landmarks)
+            out_dbg = config.alignment.aligned_images_dir / "debug" / f"{idx:04d}_{img.path.stem}_debug.png"
+            cv2.imwrite(str(out_dbg), cv2.cvtColor(dbg, cv2.COLOR_RGB2BGR))
+
+    hold = config.video.seconds_per_photo
+    fade = config.video.transition_seconds if config.video.transition == "crossfade" else 0.0
+    total_duration = compute_total_video_duration(len(aligned_frames), hold, config.video.transition, fade)
+    cycle = hold + fade
+
+    def make_frame(t: float) -> np.ndarray:
+        if len(aligned_frames) == 1 or fade <= 0.0:
+            idx = min(int(t / hold), len(aligned_frames) - 1) if hold > 0 else 0
+            return aligned_frames[idx]
+
+        idx = min(int(t / cycle), len(aligned_frames) - 1)
+        local_t = t - idx * cycle
+        if local_t <= hold or idx == len(aligned_frames) - 1:
+            return aligned_frames[idx]
+
+        alpha = min(max((local_t - hold) / fade, 0.0), 1.0)
+        f1 = aligned_frames[idx].astype(np.float32)
+        f2 = aligned_frames[idx + 1].astype(np.float32)
+        return np.clip((1.0 - alpha) * f1 + alpha * f2, 0, 255).astype(np.uint8)
+
+    target_output.parent.mkdir(parents=True, exist_ok=True)
+    clip = VideoClip(make_frame, duration=total_duration)
+    try:
+        clip.write_videofile(
+            str(target_output),
+            fps=config.video.fps,
+            codec=config.video.codec,
+            audio=False,
+            preset="medium",
+            ffmpeg_params=["-pix_fmt", "yuv420p"],
+            logger=None,
+        )
+    except Exception as exc:
+        raise RuntimeError(f"Failed to encode video '{target_output}' with codec '{config.video.codec}': {exc}") from exc
+    finally:
+        clip.close()
+
+    return target_output

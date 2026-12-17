@@ -1,21 +1,41 @@
 [paths]
-images_folder = "images"
-output_folder = "output"
+input_dir = "./input" # Ordner mit den Eingabefotos.
+output_video = "./output/face_movie.mp4" # Zieldatei für das erzeugte MP4-Video.
+recursive = true # Unterordner von input_dir ebenfalls nach Fotos durchsuchen.
 
-[check_images]
-persons_face_tag = "People/Jennifer Aniston"
+[person]
+name = "Jennifer Aniston" # Exakter Personenname aus den digiKam-Gesichts-Tags (ohne "People/"-Präfix).
 
-minimum_face_resolution = [50, 50]
-requires_face_region_tag = true
-requires_date_tag = true
-requires_frontal_face = true
-check_blurriness = true
+[video]
+width = 1200 # Videobreite in Pixeln.
+height = 1600 # Videohöhe in Pixeln.
+fps = 30 # Bildrate des Videos in Bildern pro Sekunde.
+seconds_per_photo = 0.3 # Vollständig sichtbare Standzeit pro Foto in Sekunden (ohne Überblendung).
+transition = "crossfade" # Übergangsart zwischen zwei Fotos ("crossfade" oder "none").
+transition_seconds = 0.5 # Dauer der weichen Überblendung zwischen zwei Fotos in Sekunden.
+format = "mp4" # Ausgabe-Containerformat des Videos.
+codec = "libx264" # Verwendeter FFmpeg-Video-Codec für die Kodierung.
 
-[generate_video]
-target_resolution = [800, 600]
-duration_per_image = 2
-morph_frames = 30
-fps = 30
-align_face_in_video = true
-zoom_in_face = true
-crossface_or_facemorph = "crossface"
+[framing]
+# "preserve": Originalfoto soweit wie möglich erhalten, freie Flächen unscharf auffüllen.
+# "face_crop": enger, auf das Zielgesicht zentrierter 16:9-Ausschnitt.
+mode = "preserve" # Bildgestaltungsmodus ("preserve" erhält das Foto, "face_crop" zoomt eng aufs Gesicht).
+background = "blurred" # Füllung freier Leinwandflächen in "preserve" ("blurred" weichgezeichnet oder "black" schwarz).
+
+[alignment]
+face_margin = 0.25 # Zusätzlicher Randanteil um das Gesicht, damit Stirn und Kinn sichtbar bleiben.
+save_aligned_images = false # Ausgerichtete Einzelbilder zusätzlich als PNG-Dateien speichern.
+save_debug_images = false # Kontrollbilder mit eingezeichneter digiKam-Region und Landmarks speichern.
+
+[quality]
+min_face_size_px = 75 # Mindestgröße (Breite und Höhe) der Gesichtsregion in Quellpixeln.
+max_upscale_factor = 1.5 # Max. Skalierungsfaktor vom Quell-Augenabstand zur Zielgröße (verhindert starkes Verpixeln).
+check_visibility = true # Prüft Plausibilität der Landmarks sowie zu starke Kopfneigung/-drehung.
+check_blur = false # Aktiviert eine zusätzliche Schärfeprüfung des Gesichts per Laplacian-Varianz. # TODO Das ist noch nicht ganz gut und funktioniert bei alten scanned Images nicht gut.
+skip_similar_images = true # Überspringt nahezu identische Fotos innerhalb von 24 Stunden anhand des Aufnahmedatums.
+max_images_per_same_year = 10 # Begrenzt die maximale Anzahl akzeptierter Fotos pro Aufnahmejahr. Für unbegrenzt auf "none" setzen oder Zeile auskommentieren.
+max_images_per_same_year_rule = "equal" # Auswahlregel bei Jahreslimit: "equal" verteilt möglichst gleichmäßig auf die 4 Quartale (mit Ausgleich aus anderen Quartalen), "random" wählt zufällig.
+
+[metadata]
+read_embedded_xmp = true # Liest direkt in den Bilddateien eingebettete XMP-Metadaten aus.
+read_xmp_sidecars = true # Liest zugehörige XMP-Sidecar-Dateien (.jpg.xmp / .xmp) mit Priorität vor eingebettetem XMP.

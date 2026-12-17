@@ -1,0 +1,202 @@
+"""CLI entry point and pipeline orchestration for face-movie."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+import tomllib
+from pathlib import Path
+from typing import Any
+
+from pydantic import ValidationError
+
+from face_movie.check_images.check_images import CheckResult, check_and_process_images
+from face_movie.generate_video.generate_video import compute_total_video_duration, create_face_movie, sort_images_chronologically
+from face_movie.pydantic_models.pydantic_models import FaceMovieConfig
+from face_movie.read_images.read_images import read_images_from_folder
+
+
+def _resolve_relative_path(base_dir: Path, path: Path) -> Path:
+    return path if path.is_absolute() else (base_dir / path)
+
+
+def load_config(config_path: Path) -> FaceMovieConfig:
+    """Load and validate TOML configuration, resolving relative paths against config_path.parent."""
+    if not config_path.is_file():
+        raise FileNotFoundError(
+            f"Configuration file not found: '{config_path}'. "
+            "Provide a valid path via --config or create config.toml in the project root."
+        )
+
+    try:
+        with open(config_path, "rb") as f:
+            raw_data: dict[str, Any] = tomllib.load(f)
+    except tomllib.TOMLDecodeError as exc:
+        raise ValueError(f"Invalid TOML syntax in '{config_path}': {exc}") from exc
+
+    try:
+        cfg = FaceMovieConfig.model_validate(raw_data)
+    except ValidationError as exc:
+        raise ValueError(f"Invalid configuration in '{config_path}':\n{exc}") from exc
+
+    base_dir = config_path.resolve().parent
+    cfg.paths.input_dir = _resolve_relative_path(base_dir, cfg.paths.input_dir)
+    cfg.paths.output_video = _resolve_relative_path(base_dir, cfg.paths.output_video)
+    cfg.alignment.aligned_images_dir = _resolve_relative_path(base_dir, cfg.alignment.aligned_images_dir)
+    cfg.alignment.landmark_model_path = _resolve_relative_path(base_dir, cfg.alignment.landmark_model_path)
+    cfg.metadata.report_path = _resolve_relative_path(base_dir, cfg.metadata.report_path)
+    return cfg
+
+
+def write_report(result: CheckResult, config: FaceMovieConfig) -> Path:
+    """Write a JSON processing report with accepted and excluded image details."""
+    report_path = config.metadata.report_path
+    report_path.parent.mkdir(parents=True, exist_ok=True)
+    sorted_accepted = sort_images_chronologically(result.accepted)
+
+    payload = {
+        "person": config.person.name,
+        "summary": {
+            "total_found": result.summary.total_found,
+            "person_matched": result.summary.person_matched,
+            "accepted": result.summary.accepted,
+            "excluded_by_reason": result.summary.excluded_by_reason,
+            "missing_date_count": result.summary.missing_date_count,
+        },
+        "accepted": [
+            {
+                "path": str(img.path),
+                "person_name": img.person_name,
+                "region_source": img.region_source,
+                "face_region": list(img.face_region),
+                "face_resolution": list(img.face_resolution),
+                "image_resolution": list(img.image_resolution),
+                "creation_date": img.creation_date.isoformat() if img.creation_date else None,
+                "date_source": img.date_source,
+                "exif_orientation": img.exif_orientation,
+                "qa_details": img.qa_details,
+            }
+            for img in sorted_accepted
+        ],
+        "excluded": [
+            {
+                "path": str(ex.path),
+                "reason_code": ex.reason_code,
+                "reason_message": ex.reason_message,
+                "details": ex.details,
+            }
+            for ex in result.excluded
+        ],
+    }
+    report_path.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
+    return report_path
+
+
+def print_summary(result: CheckResult, dry_run: bool = False) -> None:
+    """Print a human-readable summary of processed images."""
+    s = result.summary
+    print("\n--- Summary ---")
+    print(f"Found images      : {s.total_found}")
+    print(f"Person matched    : {s.person_matched}")
+    print(f"Accepted          : {s.accepted}")
+    print(f"Missing date tags : {s.missing_date_count}")
+    if s.excluded_by_reason:
+        print("Excluded by reason:")
+        for reason, count in sorted(s.excluded_by_reason.items()):
+            print(f"  - {reason}: {count}")
+
+    if dry_run:
+        print("\n[Dry-Run] Accepted images (chronological):")
+        for img in sort_images_chronologically(result.accepted):
+            dt_str = img.creation_date.isoformat() if img.creation_date else f"NO_DATE ({img.date_source})"
+            print(f"  + {img.path} | person={img.person_name} | region={img.face_region} ({img.region_source}) | date={dt_str}")
+        if result.excluded:
+            print("\n[Dry-Run] Excluded images:")
+            for ex in result.excluded:
+                print(f"  - {ex.path} | {ex.reason_code}: {ex.reason_message}")
+
+
+def build_arg_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description="Create an aligned face-movie MP4 from digiKam-tagged photos.")
+    parser.add_argument("--config", type=Path, default=Path("config.toml"), help="Path to TOML configuration file.")
+    parser.add_argument("--dry-run", action="store_true", help="Inspect metadata, regions, and QA without rendering video.")
+    parser.add_argument("--person", type=str, default=None, help="Override person.name from TOML.")
+    parser.add_argument("--input-dir", type=Path, default=None, help="Override paths.input_dir from TOML.")
+    parser.add_argument("--output-video", type=Path, default=None, help="Override paths.output_video from TOML.")
+    parser.add_argument("--mode", choices=["preserve", "face_crop"], default=None, help="Override framing.mode from TOML.")
+    parser.add_argument("--min-face-size", type=int, default=None, help="Override quality.min_face_size_px from TOML.")
+    parser.add_argument("--check-visibility", action=argparse.BooleanOptionalAction, default=None, help="Enable/disable quality.check_visibility.")
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_arg_parser()
+    args = parser.parse_args(argv)
+
+    try:
+        config = load_config(args.config)
+    except (FileNotFoundError, ValueError) as exc:
+        print(f"Configuration error: {exc}", file=sys.stderr)
+        return 1
+
+    if args.person is not None:
+        config.person.name = " ".join(args.person.split())
+    if args.input_dir is not None:
+        config.paths.input_dir = args.input_dir
+    if args.output_video is not None:
+        config.paths.output_video = args.output_video
+    if args.mode is not None:
+        config.framing.mode = args.mode
+    if args.min_face_size is not None:
+        config.quality.min_face_size_px = args.min_face_size
+    if args.check_visibility is not None:
+        config.quality.check_visibility = args.check_visibility
+
+    print(f"Target person : {config.person.name}")
+    print(f"Input folder  : {config.paths.input_dir} (recursive={config.paths.recursive})")
+
+    try:
+        images_raw = read_images_from_folder(config.paths.input_dir, recursive=config.paths.recursive)
+    except (FileNotFoundError, NotADirectoryError) as exc:
+        print(f"Input error: {exc}", file=sys.stderr)
+        return 1
+
+    try:
+        result = check_and_process_images(images_raw, config)
+    except FileNotFoundError as exc:
+        print(f"Model error: {exc}", file=sys.stderr)
+        return 1
+
+    print_summary(result, dry_run=args.dry_run)
+
+    if config.metadata.save_report:
+        report_file = write_report(result, config)
+        print(f"Report saved to: {report_file}")
+
+    if args.dry_run:
+        return 0
+
+    if not result.accepted:
+        print("No accepted images remaining after filtering/QA; skipping video rendering.")
+        return 0
+
+    expected_duration = compute_total_video_duration(
+        len(result.accepted),
+        config.video.seconds_per_photo,
+        config.video.transition,
+        config.video.transition_seconds,
+    )
+    print(f"\nRendering {len(result.accepted)} images -> {config.paths.output_video} ({expected_duration:.2f}s @ {config.video.fps} fps)...")
+    try:
+        out_path = create_face_movie(result.accepted, config)
+    except RuntimeError as exc:
+        print(f"Video error: {exc}", file=sys.stderr)
+        return 1
+
+    print(f"Video saved to: {out_path}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

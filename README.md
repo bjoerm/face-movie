@@ -1,38 +1,41 @@
 # face-movie
 
-Project is in very early development.
+Generates an MP4 video from a photo collection while keeping a selected person's face aligned, centered, and consistently sized across all frames. Person selection relies on **digiKam face regions** (MWG-RS / Microsoft Photo XMP), and all processing runs locally.
 
-Inspired by Google Picasa's Face Movie function and [andrewdcampbell's face-movie Repo](https://github.com/andrewdcampbell/face-movie).
+![Face-Movie Demo (Jennifer Aniston)](assets/jennifer_aniston_demo.gif)
 
-## Additional inspirations
+## Installation & Quick Start
 
-https://github.com/deepinsight/insightface
-https://github.com/deepinsight/insightface/tree/master/python-package
-https://insightface.ai/projects
-https://insightface.ai/retinaface
-https://ai.google.dev/edge/mediapipe/solutions/vision/face_landmarker/python?hl=en
-    https://github.com/google-ai-edge/mediapipe-samples/blob/main/examples/face_landmarker/python/%5BMediaPipe_Python_Tasks%5D_Face_Landmarker.ipynb
+Requires Python >= 3.11 and [uv](https://docs.astral.sh/uv/).
 
+```bash
+uv sync --all-extras
+```
 
+Download the local MediaPipe face landmark model once to `models/face_landmarker.task`:
 
-## Structure (draft)
+```bash
+mkdir -p models
+curl -L -o models/face_landmarker.task https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task
+```
 
-### Main components
-* List of tuples (images and optional[coordinates to face regions]).
-* Detect face regions, if not already provided.
-* Details and some image manipulations:
-    * Determine target resolution (and aspect ration)
-    * Determin main face size (from the prodided images?)
-    * Crop the faces from the images, if they are too big.
-    * Resize faces to match main face size.
-* Resize images to match
+Place your photos into `input/`, adjust `config.toml`, and run:
 
+```bash
+uv run face-movie --dry-run   # Inspect metadata, regions, and QA without rendering video
+uv run face-movie             # Render output/face_movie.mp4 and write output/report.json
+```
 
+Individual options can be overridden via CLI flags (e.g., `uv run face-movie --person "Max Mustermann" --mode face_crop`).
 
-### Optional components
-* Image filter (that can lead to drops from the initial images list):
-    * Detect if face is frontal
-    * Detect if image is sharp or blurry
+## Configuration & Prerequisites
 
-# Misc
-Images in this repo are taken from commons.wikimedia.org (2026-02-15).
+- All configuration options are documented inline in [`config.toml`](config.toml).
+- **digiKam metadata:** Photos must include a stored face region (embedded XMP or `.jpg.xmp`/`.xmp` sidecar) and a capture timestamp (EXIF/XMP). Set `[person].name` to the exact person name without any `People/` prefix.
+- **Output & report:** Alongside the rendered MP4, `output/report.json` records every accepted photo and the exact exclusion reason for skipped photos (e.g., `person_not_found`, `face_too_small`, `upscale_exceeded`, `similar_image`, `missing_timestamp_data`, `max_images_per_same_year_reached`).
+
+## Tests
+
+```bash
+uv run pytest
+```
