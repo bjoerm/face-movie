@@ -1,10 +1,10 @@
-# Background overlay
+# Background overlay (Added via Qwen 3.8 Flash Next Code on 2026-12-17)
 * Aktuell wird eine blurry Variante des originalen Bildes genommen, um den Hintergrund auf die Videogröße aufzufüllen, wenn der Kopfausschnitt nur klein ist. Sprich man sieht immer nur das aktuelle Bild.
 * Verändere dies dahin, dass beim ersten Foto mit einem schwarzen Hintergrund gestartet wird. Anschließend werden die Fotos einfach gestapelt im Video. Sprich, man sieht im Hintergrund vielleicht noch Teile eines oder mehrerer vorheriger Fotos.
 * Jedes Foto bekommt außen einen kleinen weißen Rahmen. Vielleicht so 10 Pixel. Das aber auch als option in der option.toml in den Einstellungen setzen mit der Möglichkeit hier 0 Pixel zu wählen.
 
 # Is checking images parallized?
-Der Teil "Checking images" dauert aktuell recht lange. Schaue bitte, ob das schon mehrere CPU-Kerne nutzt. Wenn nicht, dann bitte einbauen. Default alle bis auf einen CPU-Kern.
+Der Teil "Checking images" dauert aktuell recht lange. Schaue bitte, ob das schon mehrere CPU-Kerne nutzt. Wenn nicht, dann bitte einbauen. Default alle bis auf einen CPU-Kern nutzen. Wenn nur ein CPU-Kern verfügbar ist, dann halt nur einen.
 
 # Import from digikam 
 Kannst du die ZUSÄTZLICHE Möglichkeit einbauen, dass man die Digikam Datenbank nimmt und in dieser nach dem in der config.toml angegebenen Personentag sucht. Und die entsprechenden Pfade zu den einzelnen Bildern übernimmt als Quelle für das Programm? Dann würde man sich das Kopieren in den input Ordner ersparen und dieses Programm direkt von der Quelle lesen. Dies aber nicht für raw-Dateien nutzen (wie .arw oder andere). Hierzu einen Hinweis in die config.toml.

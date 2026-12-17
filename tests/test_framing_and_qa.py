@@ -8,16 +8,22 @@ from pathlib import Path
 import numpy as np
 import pytest
 
+from pydantic import ValidationError
+
 from face_movie.check_images.check_images import check_and_process_images, evaluate_visibility
 from face_movie.check_images.landmarks import FaceLandmarksResult
 from face_movie.generate_video.framing import (
     build_reference_landmarks,
     estimate_similarity_transform,
+    build_initial_canvas,
+    expanded_photo_quad,
     render_aligned_frame,
+    render_photo_layer,
+    render_stacked_frame,
 )
 from face_movie.generate_video.generate_video import compute_total_video_duration, sort_images_chronologically
 from face_movie.main import load_config
-from face_movie.pydantic_models.pydantic_models import FaceMovieConfig, ImageRaw, ImageRefined, PersonConfig, QualityConfig
+from face_movie.pydantic_models.pydantic_models import FaceMovieConfig, FramingConfig, ImageRaw, ImageRefined, PersonConfig, QualityConfig
 from tests.test_metadata import SAMPLE_MWG_XMP, _make_jpeg_bytes
 
 
@@ -41,6 +47,99 @@ def test_preserve_vs_face_crop_and_blurred_background():
 
     frame_crop = render_aligned_frame(img, landmarks, 1920, 1080, mode="face_crop", background="blurred", face_margin=0.25)
     assert frame_crop.shape == (1080, 1920, 3)
+
+
+def _landmarks_at(face_x: float, face_y: float, eye_distance: float = 120.0) -> dict[str, tuple[float, float]]:
+    """Canonical 4-point landmarks for a face centred on (face_x, face_y) in source pixels."""
+    d = eye_distance
+    return {
+        "left_eye": (face_x - d / 2.0, face_y),
+        "right_eye": (face_x + d / 2.0, face_y),
+        "nose_tip": (face_x, face_y + 0.58 * d),
+        "mouth_center": (face_x, face_y + 1.12 * d),
+    }
+
+
+def test_stacked_background_keeps_previous_photo():
+    # Two photos whose warped quads only partially overlap on the canvas.
+    img_a = np.full((900, 600, 3), (200, 30, 30), dtype=np.uint8)
+    img_b = np.full((900, 600, 3), (30, 30, 200), dtype=np.uint8)
+
+    matrix_a, layer_a, mask_a = render_photo_layer(img_a, _landmarks_at(120.0, 300.0), 1920, 1080, mode="preserve", face_margin=0.25)
+    _, layer_b, mask_b = render_photo_layer(img_b, _landmarks_at(480.0, 300.0), 1920, 1080, mode="preserve", face_margin=0.25)
+
+    canvas = build_initial_canvas(img_a, 1920, 1080, "black")
+    quad_a = expanded_photo_quad(matrix_a, 900, 600, 10)
+    _, canvas = render_stacked_frame(canvas, layer_a, mask_a, quad_a, border_width=10, background_dim=0.75)
+    frame_b, _ = render_stacked_frame(canvas, layer_b, mask_b, None, border_width=0, background_dim=0.75)
+
+    # A pixel covered by photo A but not by photo B: dimmed red instead of black.
+    x, y = 1334, 532
+    assert mask_a[y, x] > 0 and mask_b[y, x] == 0
+    assert frame_b[y, x, 0] > 100
+    assert frame_b[y, x, 2] < 40
+
+    # The same pixel on a black canvas stays black, proving the value comes from photo A.
+    frame_b_on_black, _ = render_stacked_frame(
+        build_initial_canvas(img_a, 1920, 1080, "black"), layer_b, mask_b, None, border_width=0, background_dim=0.75
+    )
+    assert frame_b_on_black[y, x].sum() == 0
+
+
+def test_background_dim_does_not_compound():
+    img_a = np.full((900, 600, 3), (200, 30, 30), dtype=np.uint8)
+    img_b = np.full((900, 600, 3), (30, 200, 30), dtype=np.uint8)
+    img_c = np.full((900, 600, 3), (30, 30, 200), dtype=np.uint8)
+
+    matrix_a, layer_a, mask_a = render_photo_layer(img_a, _landmarks_at(120.0, 300.0), 1920, 1080, mode="preserve", face_margin=0.25)
+    _, layer_b, mask_b = render_photo_layer(img_b, _landmarks_at(480.0, 300.0), 1920, 1080, mode="preserve", face_margin=0.25)
+    _, layer_c, mask_c = render_photo_layer(img_c, _landmarks_at(300.0, 300.0), 1920, 1080, mode="preserve", face_margin=0.25)
+
+    x, y = 1334, 532  # covered by A only
+
+    canvas = build_initial_canvas(img_a, 1920, 1080, "black")
+    _, canvas = render_stacked_frame(canvas, layer_a, mask_a, None, border_width=0, background_dim=0.75)
+    frame_in_b, canvas = render_stacked_frame(canvas, layer_b, mask_b, None, border_width=0, background_dim=0.75)
+    frame_in_c, _ = render_stacked_frame(canvas, layer_c, mask_c, None, border_width=0, background_dim=0.75)
+
+    assert frame_in_b[y, x, 0] == frame_in_c[y, x, 0] > 0
+
+
+def test_photo_border_drawn_outside_photo():
+    img = np.full((900, 600, 3), (200, 30, 30), dtype=np.uint8)
+    landmarks = _landmarks_at(300.0, 300.0)
+
+    frame = render_aligned_frame(img, landmarks, 1920, 1080, mode="preserve", background="black", face_margin=0.25, border_width=10)
+    # Just outside the warped photo edge -> white frame; just inside -> photo colour.
+    assert tuple(int(v) for v in frame[500, 1252]) == (255, 255, 255)
+    assert tuple(int(v) for v in frame[500, 1240]) == (200, 30, 30)
+
+    frame_no_border = render_aligned_frame(img, landmarks, 1920, 1080, mode="preserve", background="black", face_margin=0.25, border_width=0)
+    assert frame_no_border[500, 1252].sum() == 0
+
+
+def test_photo_border_stacks_on_canvas():
+    img = np.full((900, 600, 3), (200, 30, 30), dtype=np.uint8)
+    matrix, layer, mask = render_photo_layer(img, _landmarks_at(300.0, 300.0), 1920, 1080, mode="preserve", face_margin=0.25)
+    quad = expanded_photo_quad(matrix, 900, 600, 10)
+
+    canvas = build_initial_canvas(img, 1920, 1080, "black")
+    _, canvas = render_stacked_frame(canvas, layer, mask, quad, border_width=10, background_dim=0.75)
+
+    # The border is stored at full brightness, so it stays visible (dimmed) under a later photo.
+    assert canvas[500, 1252, 0] == 255
+
+
+def test_framing_config_border_and_dim_bounds():
+    cfg = FaceMovieConfig(person=PersonConfig(name="Max Mustermann"), framing=FramingConfig(photo_border_width=0))
+    assert cfg.framing.photo_border_width == 0
+    assert cfg.framing.stack_previous_photos is True
+    assert cfg.framing.background == "black"
+
+    with pytest.raises(ValidationError):
+        FramingConfig(photo_border_width=-1)
+    with pytest.raises(ValidationError):
+        FramingConfig(background_dim=1.5)
 
 
 def test_similarity_transform_aligns_eyes_consistently():

@@ -5,6 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 
 import cv2
+import numpy as np
 import pytest
 
 from face_movie.check_images.check_images import check_and_process_images
@@ -14,7 +15,7 @@ from face_movie.generate_video.generate_video import (
     create_face_movie,
     sort_images_chronologically,
 )
-from face_movie.pydantic_models.pydantic_models import FaceMovieConfig, PathsConfig, PersonConfig, QualityConfig
+from face_movie.pydantic_models.pydantic_models import FaceMovieConfig, FramingConfig, PathsConfig, PersonConfig, QualityConfig
 from face_movie.read_images.read_images import read_images_from_folder
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
@@ -97,6 +98,44 @@ def test_end_to_end_pipeline_with_sample_images(tmp_path: Path, sample_landmark_
     single_video = tmp_path / "single.mp4"
     assert create_face_movie(result.accepted[:1], cfg, output_path=single_video) == single_video
     assert single_video.is_file() and single_video.stat().st_size > 0
+
+
+def test_stacked_background_and_border_in_rendered_frames(tmp_path: Path, sample_landmark_detector: LandmarkDetector):
+    """With stacking enabled, later frames keep earlier photos and every photo gets a white frame."""
+    cfg = FaceMovieConfig(
+        paths=PathsConfig(input_dir=SAMPLE_IMAGES_DIR, output_video=tmp_path / "stacked.mp4", recursive=False),
+        person=PersonConfig(name="Jennifer Aniston"),
+        quality=QualityConfig(min_face_size_px=100, max_upscale_factor=3.0),
+        framing=FramingConfig(mode="preserve", background="black", stack_previous_photos=True, background_dim=0.75, photo_border_width=4),
+    )
+    cfg.alignment.landmark_model_path = MODEL_PATH
+    cfg.video.width = 640
+    cfg.video.height = 360
+    cfg.alignment.save_aligned_images = True
+    cfg.alignment.aligned_images_dir = tmp_path / "aligned"
+
+    images_raw = read_images_from_folder(cfg.paths.input_dir, recursive=False, show_progress=False)
+    result = check_and_process_images(images_raw, cfg, landmark_detector=sample_landmark_detector, show_progress=False)
+    ordered = sort_images_chronologically(result.accepted)
+    assert len(ordered) >= 2
+
+    assert create_face_movie(ordered, cfg) is not None
+
+    saved = sorted((tmp_path / "aligned").glob("*.png"))
+    assert len(saved) == len(ordered)
+
+    first = cv2.imread(str(saved[0]))
+    second = cv2.imread(str(saved[1]))
+
+    # White frame pixels exist in both frames (BGR order from OpenCV).
+    for frame in (first, second):
+        white = np.all(frame >= 250, axis=2)
+        assert white.sum() > 0, "expected a white photo border"
+
+    # Border pixels of photo 1 stay visible (dimmed to ~0.75) in frame 2 outside photo 2's area.
+    first_border = np.all(first >= 250, axis=2)
+    dimmed = np.all(np.abs(second.astype(np.int16) - 191) <= 12, axis=2)
+    assert (first_border & dimmed).sum() > 0, "expected photo 1's border to remain in the stacked background"
 
 
 def test_jennifer_aniston_all_seven_images_chronological(tmp_path: Path, sample_landmark_detector: LandmarkDetector):

@@ -61,12 +61,15 @@ class VideoConfig(BaseModel):
 
 
 class FramingConfig(BaseModel):
-    """Canvas framing and background fill configuration."""
+    """Canvas framing, background stacking, and photo border configuration."""
 
     model_config = ConfigDict(extra="forbid")
 
     mode: Literal["preserve", "face_crop"] = Field(default="preserve", description="Framing mode: 'preserve' keeps original photo; 'face_crop' zooms to 16:9 face crop.")
-    background: Literal["blurred", "black"] = Field(default="blurred", description="Background fill for uncovered canvas areas in 'preserve' mode.")
+    background: Literal["blurred", "black"] = Field(default="black", description="Canvas fill behind the first photo (also the fill for every photo when stack_previous_photos is false).")
+    stack_previous_photos: bool = Field(default=True, description="Keep already rendered photos on the canvas instead of clearing it for each photo.")
+    background_dim: float = Field(default=0.75, ge=0.0, le=1.0, description="Brightness factor applied to accumulated background photos in each rendered frame.")
+    photo_border_width: int = Field(default=10, ge=0, description="White frame drawn outside each photo, in output pixels (0 disables it).")
 
 
 class AlignmentConfig(BaseModel):

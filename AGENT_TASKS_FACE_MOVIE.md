@@ -142,10 +142,13 @@ format = "mp4"
 codec = "libx264"
 
 [framing]
-# "preserve": Originalfoto soweit wie möglich erhalten, freie Flächen unscharf auffüllen.
+# "preserve": Originalfoto soweit wie möglich erhalten, free canvas areas filled by the stacked previous photos.
 # "face_crop": enger, auf das Zielgesicht zentrierter 16:9-Ausschnitt.
 mode = "preserve"
-background = "blurred"
+background = "black"
+stack_previous_photos = true
+background_dim = 0.75
+photo_border_width = 10
 
 [alignment]
 face_margin = 0.25

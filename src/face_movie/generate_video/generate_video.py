@@ -11,7 +11,14 @@ import numpy as np
 from moviepy import VideoClip
 
 from face_movie.check_images.check_images import decode_upright_rgb
-from face_movie.generate_video.framing import render_aligned_frame, render_debug_overlay
+from face_movie.generate_video.framing import (
+    build_initial_canvas,
+    expanded_photo_quad,
+    render_aligned_frame,
+    render_photo_layer,
+    render_stacked_frame,
+    render_debug_overlay,
+)
 from face_movie.pydantic_models.pydantic_models import FaceMovieConfig, ImageRefined
 
 
@@ -71,20 +78,46 @@ def create_face_movie(images: List[ImageRefined], config: FaceMovieConfig, outpu
     if save_debug:
         (config.alignment.aligned_images_dir / "debug").mkdir(parents=True, exist_ok=True)
 
+    stack_previous = config.framing.stack_previous_photos
+    border_width = config.framing.photo_border_width
+    canvas: np.ndarray | None = None
+
     for idx, img in enumerate(sorted_images):
         rgb, _, _, _, _ = decode_upright_rgb(img.image)
         if not img.landmarks:
             raise ValueError(f"Missing landmarks for accepted image: {img.path}")
 
-        frame = render_aligned_frame(
-            rgb,
-            img.landmarks,
-            target_width=tw,
-            target_height=th,
-            mode=config.framing.mode,
-            background=config.framing.background,
-            face_margin=config.alignment.face_margin,
-        )
+        if stack_previous:
+            matrix, layer, mask = render_photo_layer(
+                rgb,
+                img.landmarks,
+                target_width=tw,
+                target_height=th,
+                mode=config.framing.mode,
+                face_margin=config.alignment.face_margin,
+            )
+            quad = expanded_photo_quad(matrix, rgb.shape[0], rgb.shape[1], border_width) if border_width > 0 else None
+            if canvas is None:
+                canvas = build_initial_canvas(rgb, tw, th, config.framing.background)
+            frame, canvas = render_stacked_frame(
+                canvas,
+                layer,
+                mask,
+                quad,
+                border_width=border_width,
+                background_dim=config.framing.background_dim,
+            )
+        else:
+            frame = render_aligned_frame(
+                rgb,
+                img.landmarks,
+                target_width=tw,
+                target_height=th,
+                mode=config.framing.mode,
+                background=config.framing.background,
+                face_margin=config.alignment.face_margin,
+                border_width=border_width,
+            )
         aligned_frames.append(frame)
 
         if save_aligned:
