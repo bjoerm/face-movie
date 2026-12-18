@@ -14,6 +14,7 @@ from pydantic import ValidationError
 from face_movie.check_images.check_images import CheckResult, check_and_process_images, resolve_cpu_workers
 from face_movie.generate_video.generate_video import compute_total_video_duration, create_face_movie, sort_images_chronologically
 from face_movie.pydantic_models.pydantic_models import FaceMovieConfig
+from face_movie.read_images.digikam_db import read_images_from_digikam_db
 from face_movie.read_images.read_images import read_images_from_folder
 
 
@@ -43,6 +44,10 @@ def load_config(config_path: Path) -> FaceMovieConfig:
     base_dir = config_path.resolve().parent
     cfg.paths.input_dir = _resolve_relative_path(base_dir, cfg.paths.input_dir)
     cfg.paths.output_video = _resolve_relative_path(base_dir, cfg.paths.output_video)
+    if cfg.paths.digikam_db_path is not None:
+        cfg.paths.digikam_db_path = _resolve_relative_path(base_dir, cfg.paths.digikam_db_path)
+    if cfg.paths.digikam_album_root is not None:
+        cfg.paths.digikam_album_root = _resolve_relative_path(base_dir, cfg.paths.digikam_album_root)
     cfg.alignment.aligned_images_dir = _resolve_relative_path(base_dir, cfg.alignment.aligned_images_dir)
     cfg.alignment.landmark_model_path = _resolve_relative_path(base_dir, cfg.alignment.landmark_model_path)
     cfg.metadata.report_path = _resolve_relative_path(base_dir, cfg.metadata.report_path)
@@ -123,6 +128,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--dry-run", action="store_true", help="Inspect metadata, regions, and QA without rendering video.")
     parser.add_argument("--person", type=str, default=None, help="Override person.name from TOML.")
     parser.add_argument("--input-dir", type=Path, default=None, help="Override paths.input_dir from TOML.")
+    parser.add_argument("--input-source", choices=["folder", "digikam_db"], default=None, help="Override paths.input_source from TOML.")
+    parser.add_argument("--digikam-db", type=Path, default=None, help="Override paths.digikam_db_path from TOML (digiKam SQLite database file).")
     parser.add_argument("--output-video", type=Path, default=None, help="Override paths.output_video from TOML.")
     parser.add_argument("--mode", choices=["preserve", "face_crop"], default=None, help="Override framing.mode from TOML.")
     parser.add_argument("--min-face-size", type=int, default=None, help="Override quality.min_face_size_px from TOML.")
@@ -158,15 +165,39 @@ def main(argv: list[str] | None = None) -> int:
             print("Configuration error: --cpu-workers must be at least 1.", file=sys.stderr)
             return 1
         config.performance.cpu_workers = args.cpu_workers
+    if args.input_source is not None:
+        config.paths.input_source = args.input_source
+    if args.digikam_db is not None:
+        config.paths.digikam_db_path = args.digikam_db
 
     print(f"Target person : {config.person.name}")
-    print(f"Input folder  : {config.paths.input_dir} (recursive={config.paths.recursive})")
+    if config.paths.input_source == "digikam_db":
+        if config.paths.digikam_db_path is None:
+            print(
+                "Configuration error: paths.input_source = \"digikam_db\" needs paths.digikam_db_path "
+                "(or --digikam-db) pointing at the digiKam SQLite database.",
+                file=sys.stderr,
+            )
+            return 1
+        print(f"Image source  : digiKam DB {config.paths.digikam_db_path}")
+    else:
+        print(f"Input folder  : {config.paths.input_dir} (recursive={config.paths.recursive})")
     print(f"CPU workers   : {resolve_cpu_workers(config)}")
 
     try:
-        images_raw = read_images_from_folder(config.paths.input_dir, recursive=config.paths.recursive)
+        if config.paths.input_source == "digikam_db":
+            images_raw = read_images_from_digikam_db(
+                config.paths.digikam_db_path,
+                config.person.name,
+                album_root_override=config.paths.digikam_album_root,
+            )
+        else:
+            images_raw = read_images_from_folder(config.paths.input_dir, recursive=config.paths.recursive)
     except (FileNotFoundError, NotADirectoryError) as exc:
         print(f"Input error: {exc}", file=sys.stderr)
+        return 1
+    except RuntimeError as exc:
+        print(f"Database error: {exc}", file=sys.stderr)
         return 1
 
     try:

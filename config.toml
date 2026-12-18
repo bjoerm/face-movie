@@ -1,7 +1,14 @@
 [paths]
+input_source = "digikam_db" # Quelle for the photos: "folder" reads input_dir, "digikam_db" queries the digiKam SQLite database.
 input_dir = "./input" # Ordner mit den Eingabefotos.
 output_video = "./output/face_movie.mp4" # Zieldatei für das erzeugte MP4-Video.
 recursive = true # Unterordner von input_dir ebenfalls nach Fotos durchsuchen.
+# Only used when input_source = "digikam_db". The database is opened strictly read-only (mode=ro + query_only),
+# so digiKam can stay open at the same time without any table locks.
+# Only the supported picture formats are read; RAW files (.arw, .nef, .dng, .cr3, ...) and videos
+# (.mp4, .mov, ...) stored in the database are skipped.
+digikam_db_path = "C:/digikam/digikam4.db" # Pathd to the digiKam SQLite database. Leave out or set "none" for folder mode.
+digikam_album_root = "none" # Optional fixed root folder of the digiKam albums. "none" lets the program resolve it from the AlbumRoots table.  # TODO Better explain this.
 
 [person]
 name = "Jennifer Aniston" # Exakter Personenname aus den digiKam-Gesichts-Tags (ohne "People/"-Präfix).
@@ -10,7 +17,7 @@ name = "Jennifer Aniston" # Exakter Personenname aus den digiKam-Gesichts-Tags (
 width = 1200 # Videobreite in Pixeln.
 height = 1600 # Videohöhe in Pixeln.
 fps = 30 # Bildrate des Videos in Bildern pro Sekunde.
-seconds_per_photo = 0.2 # Vollständig sichtbare Standzeit pro Foto in Sekunden (ohne Überblendung).
+seconds_per_photo = 0.3 # Vollständig sichtbare Standzeit pro Foto in Sekunden (ohne Überblendung).
 transition = "crossfade" # Übergangsart zwischen zwei Fotos ("crossfade" oder "none").
 transition_seconds = 0.2 # Dauer der weichen Überblendung zwischen zwei Fotos in Sekunden.
 format = "mp4" # Ausgabe-Containerformat des Videos.

@@ -10,16 +10,19 @@ Der Teil "Checking images" dauert aktuell recht lange. Schaue bitte, ob das scho
 
 => Done: The stage now runs in worker processes (`[performance] cpu_workers`, default `auto` = all cores but one, `--cpu-workers` override). On the 2199-image input folder it dropped from 204 s to 39 s with identical results.
 
-# Import from digikam 
-Kannst du die ZUSÄTZLICHE Möglichkeit einbauen, dass man die Digikam Datenbank nimmt und in dieser nach dem in der config.toml angegebenen Personentag sucht. Und die entsprechenden Pfade zu den einzelnen Bildern übernimmt als Quelle für das Programm? Dann würde man sich das Kopieren in den input Ordner ersparen und dieses Programm direkt von der Quelle lesen. Dies aber nicht für raw-Dateien nutzen (wie .arw oder andere). Hierzu einen Hinweis in die config.toml.
+# Import from digikam (Added via Qwen 3.8 Flash Next Code on 2026-12-18)
+Kannst du die ZUSÄTZLICHE Möglichkeit einbauen, dass man die Digikam Datenbank nimmt und in dieser nach dem in der config.toml angegebenen Personentag sucht? Und die entsprechenden Pfade zu den einzelnen Bildern übernimmt als Quelle für das Programm? Dann würde man sich das Kopieren in den input Ordner ersparen und dieses Programm direkt die Fotos vom in der Datenbank gespeicherten Ort des jeweiligen Bildes lesen. 
 
 Mein Pfad lautet: C:\digikam\digikam4.db (dies als Config-Option, None ist auch okay. Uns insgesamt einen Schalter in den Optionen, ob man input Ordner nimmt oder direkt aus der Datenbank).
 es ist eine SQLite Datenbank. Und alle Zugriffe auf die Datenbank müssten so geschehen, dass es keine Locks von Tables gibt, da die Datenbank ggf. von einem zeitgleich geöffneten digiKam genutzt werden könnte.
 
-Damit du dir das Schema der Datenbank anschauen kannst, habe ich sie dir einmal in den Ordner /temp/ kopiert. dort werde ich sie morgen aber wieder löschen. sie ist nur jetzt für dich zur Verfügung.
+Damit du dir das Schema der Datenbank anschauen kannst, habe ich sie dir einmal in den Ordner /temp/ als digikam4.db kopiert. dort werde ich sie morgen aber wieder löschen. sie ist nur jetzt für dich zur Verfügung.
+
+Dies aber nicht für raw-Dateien nutzen (wie .arw oder andere). Hierzu einen Hinweis in die config.toml.
 
 Stelle Fragen, wenn etwas unklar ist.
 
+Wenn du dir die lokale /temp/digikam4.db anschaust. Schaue auch gerne, ob du auch etwas zu Ratings der einzelnen Bilder oder dort gespeicherte Face Regions je Bild sehen kannst. Diese Fünde dann bitte in einer Markdown-Datei für mögliche künftige Weiterentwicklungen dokumentieren.
 
 # Tidying up
 * Das Projekt soll uv nutzen. Können dev_requirements.txt und requirements.txt gelöscht werden?
