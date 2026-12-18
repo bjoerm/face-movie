@@ -4,19 +4,22 @@ from __future__ import annotations
 
 import io
 import logging
+import os
 import random
 from collections import Counter, defaultdict
+from concurrent.futures import ProcessPoolExecutor, as_completed
+from concurrent.futures.process import BrokenProcessPool
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import List, Literal
+from typing import Any, List, Literal
 
 import cv2
 import numpy as np
 from PIL import Image, ImageOps
 from tqdm import tqdm
 
-from face_movie.check_images.landmarks import FaceLandmarksResult, LandmarkDetector
+from face_movie.check_images.landmarks import FaceLandmarksResult, LandmarkDetector, ensure_landmark_model
 from face_movie.generate_video.framing import compute_reference_eye_distance
 from face_movie.pydantic_models.pydantic_models import (
     ExcludedImage,
@@ -33,6 +36,9 @@ from face_movie.read_images.metadata import (
 )
 
 logger = logging.getLogger(__name__)
+
+# LandmarkDetector instance owned by the current worker process (spawn workers each build their own).
+_WORKER_DETECTOR: LandmarkDetector | None = None
 
 
 @dataclass
@@ -103,6 +109,151 @@ def compute_fingerprint_similarity(fp_a: np.ndarray, fp_b: np.ndarray) -> float:
     return float(np.dot(fp_a, fp_b))
 
 
+def resolve_cpu_workers(config: FaceMovieConfig) -> int:
+    """
+    Resolve the number of worker processes for the image checking stage.
+
+    cpu_workers=None ('auto') uses every CPU core but one, so the main process stays
+    responsive; with a single core available that degrades to one worker.
+    """
+    if config.performance.cpu_workers is not None:
+        return max(1, config.performance.cpu_workers)
+    return max(1, (os.cpu_count() or 1) - 1)
+
+
+def _check_single_image(
+    img_raw: ImageRaw,
+    target_norm: str,
+    target_eye_px: float,
+    config: FaceMovieConfig,
+    detector: LandmarkDetector | None,
+) -> dict[str, Any]:
+    """
+    Run all per-image, order-independent work: decode, digiKam region matching,
+    date extraction, landmark detection, and the QA thresholds.
+
+    Returns a stage result consumed by check_and_process_images, which applies the
+    order-dependent near-duplicate filter afterwards. The image bytes stay in the
+    caller, so they are never sent back from a worker process.
+    """
+    q = config.quality
+    matched = {"person_matched": False}
+
+    def excluded(reason_code: str, reason_message: str, details: dict[str, Any] | None = None) -> dict[str, Any]:
+        return {
+            "status": "excluded",
+            "person_matched": matched["person_matched"],
+            "reason_code": reason_code,
+            "reason_message": reason_message,
+            "details": details or {},
+        }
+
+    # 1. Decode & EXIF orient
+    try:
+        rgb, raw_size, upright_size, orientation, pil_orig = decode_upright_rgb(img_raw.image)
+    except Exception as exc:
+        return excluded("decode_error", f"Could not decode image: {exc}")
+
+    # 2. Read digiKam XMP / sidecar regions and match target person strictly
+    all_regions = collect_face_regions(
+        img_raw.path,
+        img_raw.image,
+        read_embedded_xmp=config.metadata.read_embedded_xmp,
+        read_xmp_sidecars=config.metadata.read_xmp_sidecars,
+    )
+    matching_regions = [r for r in all_regions if normalize_person_name(r.person_name) == target_norm]
+    matched["person_matched"] = bool(matching_regions)
+
+    if not matching_regions:
+        return excluded(
+            "person_not_found",
+            f"No digiKam face region for '{config.person.name}' found.",
+            {"found_persons": [r.person_name for r in all_regions]},
+        )
+    if len(matching_regions) > 1:
+        return excluded(
+            "ambiguous_person_region",
+            f"Found {len(matching_regions)} regions for '{config.person.name}'; skipping ambiguous image.",
+        )
+
+    region = matching_regions[0]
+    pixel_box = map_region_to_upright_pixels(region, raw_size, upright_size, orientation)
+    if pixel_box is None:
+        return excluded("invalid_region", "Face region coordinates are invalid or outside the image bounds.")
+
+    fx, fy, fw, fh = pixel_box
+
+    # 3. Read creation date (EXIF primary, XMP fallback, never mtime)
+    embedded_xmp = extract_embedded_xmp(img_raw.image) if config.metadata.read_embedded_xmp else None
+    creation_date, date_source = extract_creation_date(pil_orig, embedded_xmp)
+    if creation_date is None:
+        return excluded("missing_timestamp_data", "Image lacks EXIF or XMP creation timestamp.")
+
+    # 4. QA: Minimum source face size
+    if min(fw, fh) < q.min_face_size_px:
+        return excluded(
+            "face_too_small",
+            f"Face region {fw}x{fh} is below min_face_size_px={q.min_face_size_px}.",
+            {"face_resolution": [fw, fh]},
+        )
+
+    # 5. Detect facial landmarks constrained to the digiKam face region
+    lm_res = detector.detect_in_region(rgb, pixel_box) if detector is not None else None
+    if lm_res is None:
+        return excluded("landmarks_not_found", "Could not detect facial landmarks inside the digiKam face region.")
+
+    # 6. QA: Upscale factor check
+    upscale_factor = target_eye_px / max(lm_res.inter_ocular_px, 1e-6)
+    if upscale_factor > q.max_upscale_factor:
+        return excluded(
+            "upscale_exceeded",
+            (
+                f"Required upscale factor {upscale_factor:.2f}x exceeds "
+                f"max_upscale_factor={q.max_upscale_factor:.2f}x."
+            ),
+            {"upscale_factor": round(upscale_factor, 3), "inter_ocular_px": round(lm_res.inter_ocular_px, 1)},
+        )
+
+    # 7. QA: Optional visibility check (pose / landmark plausibility)
+    if q.check_visibility:
+        vis_ok, vis_msg = evaluate_visibility(lm_res, max_roll_deg=q.max_roll_deg, max_yaw_ratio=q.max_yaw_ratio)
+        if not vis_ok:
+            return excluded(
+                "visibility_failed",
+                vis_msg,
+                {"roll_deg": round(lm_res.roll_deg, 1), "yaw_ratio": round(lm_res.yaw_ratio, 3)},
+            )
+
+    # 8. QA: Optional blurriness check
+    blur_score = compute_face_blur_score(rgb, pixel_box)
+    if q.check_blur and blur_score < q.blur_threshold:
+        return excluded(
+            "blur_failed",
+            f"Face sharpness {blur_score:.1f} is below blur_threshold={q.blur_threshold:.1f}.",
+            {"blur_score": round(blur_score, 2)},
+        )
+
+    return {
+        "status": "candidate",
+        "person_matched": True,
+        "image_resolution": upright_size,
+        "face_region": pixel_box,
+        "face_resolution": (fw, fh),
+        "person_name": region.person_name,
+        "region_source": f"{region.source_kind}_{region.schema}",
+        "creation_date": creation_date,
+        "date_source": date_source,
+        "exif_orientation": orientation,
+        "landmarks": lm_res.as_dict(),
+        "fingerprint": compute_image_fingerprint(rgb),
+        "upscale_factor": upscale_factor,
+        "blur_score": blur_score,
+        "inter_ocular_px": lm_res.inter_ocular_px,
+        "roll_deg": lm_res.roll_deg,
+        "yaw_ratio": lm_res.yaw_ratio,
+    }
+
+
 def evaluate_visibility(lm: FaceLandmarksResult, max_roll_deg: float, max_yaw_ratio: float) -> tuple[bool, str]:
     """
     Check landmark plausibility, head roll/yaw, and basic occlusion/orientation.
@@ -124,6 +275,84 @@ def evaluate_visibility(lm: FaceLandmarksResult, max_roll_deg: float, max_yaw_ra
     return True, ""
 
 
+def _init_check_worker(model_path: str) -> None:
+    """Pool initializer: give each worker process its own MediaPipe detector."""
+    global _WORKER_DETECTOR
+    cv2.setNumThreads(0)  # keep library-internal threading from oversubscribing the cores
+    _WORKER_DETECTOR = LandmarkDetector(Path(model_path))
+
+
+def _check_worker_task(payload: tuple[Path, str, float, FaceMovieConfig]) -> dict[str, Any]:
+    """
+    Run the per-image stage inside a worker process.
+
+    Only the file path crosses the process boundary; the worker re-reads the bytes
+    from disk, which is far cheaper than pickling several MB of image data per image.
+    """
+    img_path, target_norm, target_eye_px, config = payload
+    try:
+        img_raw = ImageRaw(path=img_path, image=img_path.read_bytes())
+    except OSError as exc:
+        return {"status": "excluded", "person_matched": False, "reason_code": "decode_error", "reason_message": f"Could not read image: {exc}", "details": {}}
+    return _check_single_image(img_raw, target_norm, target_eye_px, config, _WORKER_DETECTOR)
+
+
+def _run_stage_checks(
+    images: List[ImageRaw],
+    config: FaceMovieConfig,
+    target_norm: str,
+    target_eye_px: float,
+    landmark_detector: LandmarkDetector | None,
+    workers: int,
+    show_progress: bool,
+) -> List[dict[str, Any]]:
+    """
+    Run the order-independent per-image stage for every image, in parallel when possible.
+
+    A caller-injected detector (used by the tests) cannot be pickled to worker processes,
+    so that case stays in-process. Results are returned in input order.
+    """
+    workers = min(workers, max(1, len(images)))
+    if landmark_detector is not None or workers <= 1:
+        own_detector = landmark_detector is None
+        detector = landmark_detector
+        if own_detector:
+            ensure_landmark_model(config.alignment.landmark_model_path)
+            detector = LandmarkDetector(config.alignment.landmark_model_path)
+        stages: List[dict[str, Any]] = []
+        try:
+            for img_raw in tqdm(images, desc="Checking images", unit="img", disable=not show_progress):
+                stages.append(_check_single_image(img_raw, target_norm, target_eye_px, config, detector))
+        finally:
+            if own_detector:
+                detector.close()
+        return stages
+
+    ensure_landmark_model(config.alignment.landmark_model_path)
+    stages = [{} for _ in images]
+    executor = ProcessPoolExecutor(
+        max_workers=workers,
+        initializer=_init_check_worker,
+        initargs=(str(config.alignment.landmark_model_path),),
+    )
+    try:
+        futures = {
+            executor.submit(_check_worker_task, (img_raw.path, target_norm, target_eye_px, config)): idx
+            for idx, img_raw in enumerate(images)
+        }
+        with tqdm(total=len(images), desc="Checking images", unit="img", disable=not show_progress) as bar:
+            for future in as_completed(futures):
+                idx = futures[future]
+                stages[idx] = future.result()
+                bar.update(1)
+        return stages
+    except BrokenProcessPool as exc:
+        logger.warning("Parallel image checking failed (%s); falling back to a single process.", exc)
+        return _run_stage_checks(images, config, target_norm, target_eye_px, None, 1, show_progress)
+    finally:
+        executor.shutdown(cancel_futures=True)
+
+
 def check_and_process_images(
     images: List[ImageRaw],
     config: FaceMovieConfig,
@@ -133,6 +362,10 @@ def check_and_process_images(
     """
     Filter images by digiKam face tags, extract landmarks within the target person's region,
     and run quality checks (source resolution, upscale factor, visibility, optional blur).
+
+    The per-image work is spread over 'performance.cpu_workers' worker processes (default:
+    every CPU core but one). The order-dependent near-duplicate and yearly-limit filters
+    stay in the main process, so the outcome matches a single-threaded run.
     """
     target_norm = normalize_person_name(config.person.name)
     target_eye_px = compute_reference_eye_distance(
@@ -141,220 +374,89 @@ def check_and_process_images(
         config.alignment.face_margin,
     )
 
+    workers = resolve_cpu_workers(config)
+    stages = _run_stage_checks(images, config, target_norm, target_eye_px, landmark_detector, workers, show_progress)
+
     accepted: List[ImageRefined] = []
     excluded: List[ExcludedImage] = []
     accepted_fingerprints: List[tuple[datetime, np.ndarray, Path]] = []
     person_matched = 0
     missing_date_count = 0
 
-    own_detector = False
-    if landmark_detector is None:
-        landmark_detector = LandmarkDetector(config.alignment.landmark_model_path)
-        own_detector = True
-
-    try:
-        for img_raw in tqdm(images, desc="Checking images", unit="img", disable=not show_progress):
-            # 1. Decode & EXIF orient
-            try:
-                rgb, raw_size, upright_size, orientation, pil_orig = decode_upright_rgb(img_raw.image)
-            except Exception as exc:
-                excluded.append(
-                    ExcludedImage(
-                        path=img_raw.path,
-                        reason_code="decode_error",
-                        reason_message=f"Could not decode image: {exc}",
-                    )
-                )
-                continue
-
-            # 2. Read digiKam XMP / sidecar regions and match target person strictly
-            all_regions = collect_face_regions(
-                img_raw.path,
-                img_raw.image,
-                read_embedded_xmp=config.metadata.read_embedded_xmp,
-                read_xmp_sidecars=config.metadata.read_xmp_sidecars,
-            )
-            matching_regions = [r for r in all_regions if normalize_person_name(r.person_name) == target_norm]
-
-            if not matching_regions:
-                excluded.append(
-                    ExcludedImage(
-                        path=img_raw.path,
-                        reason_code="person_not_found",
-                        reason_message=f"No digiKam face region for '{config.person.name}' found.",
-                        details={"found_persons": [r.person_name for r in all_regions]},
-                    )
-                )
-                continue
-
-            if len(matching_regions) > 1:
-                excluded.append(
-                    ExcludedImage(
-                        path=img_raw.path,
-                        reason_code="ambiguous_person_region",
-                        reason_message=f"Found {len(matching_regions)} regions for '{config.person.name}'; skipping ambiguous image.",
-                    )
-                )
-                continue
-
+    for img_raw, stage in zip(images, stages):
+        if stage["person_matched"]:
             person_matched += 1
-            region = matching_regions[0]
-            pixel_box = map_region_to_upright_pixels(region, raw_size, upright_size, orientation)
-            if pixel_box is None:
-                excluded.append(
-                    ExcludedImage(
-                        path=img_raw.path,
-                        reason_code="invalid_region",
-                        reason_message="Face region coordinates are invalid or outside the image bounds.",
-                    )
-                )
-                continue
 
-            fx, fy, fw, fh = pixel_box
-
-            # 3. Extract creation date (EXIF primary, XMP fallback, never mtime)
-            embedded_xmp = extract_embedded_xmp(img_raw.image) if config.metadata.read_embedded_xmp else None
-            creation_date, date_source = extract_creation_date(pil_orig, embedded_xmp)
-            if creation_date is None:
+        if stage["status"] == "excluded":
+            if stage["reason_code"] == "missing_timestamp_data":
                 missing_date_count += 1
-                excluded.append(
-                    ExcludedImage(
-                        path=img_raw.path,
-                        reason_code="missing_timestamp_data",
-                        reason_message="Image lacks EXIF or XMP creation timestamp.",
-                    )
-                )
-                continue
-
-            # 4. QA: Minimum source face size
-            if min(fw, fh) < config.quality.min_face_size_px:
-                excluded.append(
-                    ExcludedImage(
-                        path=img_raw.path,
-                        reason_code="face_too_small",
-                        reason_message=f"Face region {fw}x{fh} is below min_face_size_px={config.quality.min_face_size_px}.",
-                        details={"face_resolution": [fw, fh]},
-                    )
-                )
-                continue
-
-            # 4. Detect facial landmarks constrained to the digiKam face region
-            lm_res = landmark_detector.detect_in_region(rgb, pixel_box)
-            if lm_res is None:
-                excluded.append(
-                    ExcludedImage(
-                        path=img_raw.path,
-                        reason_code="landmarks_not_found",
-                        reason_message="Could not detect facial landmarks inside the digiKam face region.",
-                    )
-                )
-                continue
-
-            # 5. QA: Upscale factor check
-            upscale_factor = target_eye_px / max(lm_res.inter_ocular_px, 1e-6)
-            if upscale_factor > config.quality.max_upscale_factor:
-                excluded.append(
-                    ExcludedImage(
-                        path=img_raw.path,
-                        reason_code="upscale_exceeded",
-                        reason_message=(
-                            f"Required upscale factor {upscale_factor:.2f}x exceeds "
-                            f"max_upscale_factor={config.quality.max_upscale_factor:.2f}x."
-                        ),
-                        details={"upscale_factor": round(upscale_factor, 3), "inter_ocular_px": round(lm_res.inter_ocular_px, 1)},
-                    )
-                )
-                continue
-
-            # 6. QA: Optional visibility check (pose / landmark plausibility)
-            if config.quality.check_visibility:
-                vis_ok, vis_msg = evaluate_visibility(
-                    lm_res,
-                    max_roll_deg=config.quality.max_roll_deg,
-                    max_yaw_ratio=config.quality.max_yaw_ratio,
-                )
-                if not vis_ok:
-                    excluded.append(
-                        ExcludedImage(
-                            path=img_raw.path,
-                            reason_code="visibility_failed",
-                            reason_message=vis_msg,
-                            details={"roll_deg": round(lm_res.roll_deg, 1), "yaw_ratio": round(lm_res.yaw_ratio, 3)},
-                        )
-                    )
-                    continue
-
-            # 7. QA: Optional blurriness check
-            blur_score = compute_face_blur_score(rgb, pixel_box)
-            if config.quality.check_blur and blur_score < config.quality.blur_threshold:
-                excluded.append(
-                    ExcludedImage(
-                        path=img_raw.path,
-                        reason_code="blur_failed",
-                        reason_message=f"Face sharpness {blur_score:.1f} is below blur_threshold={config.quality.blur_threshold:.1f}.",
-                        details={"blur_score": round(blur_score, 2)},
-                    )
-                )
-                continue
-
-            # 8. QA: Skip near-duplicate images within 24 hours of capture timestamp
-            if config.quality.skip_similar_images:
-                fp = compute_image_fingerprint(rgb)
-                duplicate_match: tuple[Path, float, float] | None = None
-                for acc_dt, acc_fp, acc_path in accepted_fingerprints:
-                    dt_diff_sec = abs((creation_date - acc_dt).total_seconds())
-                    if dt_diff_sec <= 86400.0:
-                        sim = compute_fingerprint_similarity(fp, acc_fp)
-                        if sim >= config.quality.similarity_threshold:
-                            duplicate_match = (acc_path, sim, dt_diff_sec)
-                            break
-
-                if duplicate_match is not None:
-                    dup_path, sim, dt_diff_sec = duplicate_match
-                    excluded.append(
-                        ExcludedImage(
-                            path=img_raw.path,
-                            reason_code="similar_image",
-                            reason_message=(
-                                f"Image is too similar ({sim:.3f}) to '{dup_path.name}' "
-                                f"taken {dt_diff_sec / 3600.0:.1f}h apart."
-                            ),
-                            details={
-                                "similar_to": str(dup_path),
-                                "similarity": round(sim, 4),
-                                "time_diff_hours": round(dt_diff_sec / 3600.0, 2),
-                            },
-                        )
-                    )
-                    continue
-
-                accepted_fingerprints.append((creation_date, fp, img_raw.path))
-
-            accepted.append(
-                ImageRefined(
+            excluded.append(
+                ExcludedImage(
                     path=img_raw.path,
-                    image=img_raw.image,
-                    image_resolution=upright_size,
-                    face_region=pixel_box,
-                    face_resolution=(fw, fh),
-                    person_name=region.person_name,
-                    region_source=f"{region.source_kind}_{region.schema}",
-                    creation_date=creation_date,
-                    date_source=date_source,
-                    exif_orientation=orientation,
-                    landmarks=lm_res.as_dict(),
-                    qa_details={
-                        "upscale_factor": round(upscale_factor, 3),
-                        "inter_ocular_px": round(lm_res.inter_ocular_px, 1),
-                        "roll_deg": round(lm_res.roll_deg, 1),
-                        "yaw_ratio": round(lm_res.yaw_ratio, 3),
-                        "blur_score": round(blur_score, 2),
-                    },
+                    reason_code=stage["reason_code"],
+                    reason_message=stage["reason_message"],
+                    details=stage["details"],
                 )
             )
-    finally:
-        if own_detector:
-            landmark_detector.close()
+            continue
+
+        creation_date: datetime = stage["creation_date"]
+
+        # QA: Skip near-duplicate images within 24 hours of an already accepted capture timestamp
+        if config.quality.skip_similar_images:
+            fp = stage["fingerprint"]
+            duplicate_match: tuple[Path, float, float] | None = None
+            for acc_dt, acc_fp, acc_path in accepted_fingerprints:
+                dt_diff_sec = abs((creation_date - acc_dt).total_seconds())
+                if dt_diff_sec <= 86400.0:
+                    sim = compute_fingerprint_similarity(fp, acc_fp)
+                    if sim >= config.quality.similarity_threshold:
+                        duplicate_match = (acc_path, sim, dt_diff_sec)
+                        break
+
+            if duplicate_match is not None:
+                dup_path, sim, dt_diff_sec = duplicate_match
+                excluded.append(
+                    ExcludedImage(
+                        path=img_raw.path,
+                        reason_code="similar_image",
+                        reason_message=(
+                            f"Image is too similar ({sim:.3f}) to '{dup_path.name}' "
+                            f"taken {dt_diff_sec / 3600.0:.1f}h apart."
+                        ),
+                        details={
+                            "similar_to": str(dup_path),
+                            "similarity": round(sim, 4),
+                            "time_diff_hours": round(dt_diff_sec / 3600.0, 2),
+                        },
+                    )
+                )
+                continue
+
+            accepted_fingerprints.append((creation_date, fp, img_raw.path))
+
+        accepted.append(
+            ImageRefined(
+                path=img_raw.path,
+                image=img_raw.image,
+                image_resolution=stage["image_resolution"],
+                face_region=stage["face_region"],
+                face_resolution=stage["face_resolution"],
+                person_name=stage["person_name"],
+                region_source=stage["region_source"],
+                creation_date=creation_date,
+                date_source=stage["date_source"],
+                exif_orientation=stage["exif_orientation"],
+                landmarks=stage["landmarks"],
+                qa_details={
+                    "upscale_factor": round(stage["upscale_factor"], 3),
+                    "inter_ocular_px": round(stage["inter_ocular_px"], 1),
+                    "roll_deg": round(stage["roll_deg"], 1),
+                    "yaw_ratio": round(stage["yaw_ratio"], 3),
+                    "blur_score": round(stage["blur_score"], 2),
+                },
+            )
+        )
 
     if config.quality.max_images_per_same_year is not None:
         accepted, year_excluded = apply_yearly_limit(

@@ -15,7 +15,7 @@ from face_movie.generate_video.generate_video import (
     create_face_movie,
     sort_images_chronologically,
 )
-from face_movie.pydantic_models.pydantic_models import FaceMovieConfig, FramingConfig, PathsConfig, PersonConfig, QualityConfig
+from face_movie.pydantic_models.pydantic_models import FaceMovieConfig, FramingConfig, PathsConfig, PerformanceConfig, PersonConfig, QualityConfig
 from face_movie.read_images.read_images import read_images_from_folder
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
@@ -166,3 +166,44 @@ def test_jennifer_aniston_all_seven_images_chronological(tmp_path: Path, sample_
 
     out_video = create_face_movie(ordered, cfg)
     assert out_video is not None and out_video.is_file() and out_video.stat().st_size > 0
+
+
+def test_single_worker_creates_its_own_detector(tmp_path: Path, sample_landmark_detector: LandmarkDetector):
+    """cpu_workers=1 must stay in-process and still build its own detector when none is injected."""
+    images_raw = read_images_from_folder(SAMPLE_IMAGES_DIR, recursive=False, show_progress=False)
+    cfg = FaceMovieConfig(
+        paths=PathsConfig(input_dir=SAMPLE_IMAGES_DIR, output_video=tmp_path / "ja_1w.mp4", recursive=False),
+        person=PersonConfig(name="Jennifer Aniston"),
+        quality=QualityConfig(min_face_size_px=100, max_upscale_factor=3.0),
+        performance=PerformanceConfig(cpu_workers=1),
+    )
+    cfg.alignment.landmark_model_path = MODEL_PATH
+
+    result = check_and_process_images(images_raw, cfg, show_progress=False)
+    assert result.summary.accepted == 7
+    assert result.summary.excluded_by_reason == {"person_not_found": 4}
+
+
+def test_parallel_checking_matches_serial(tmp_path: Path, sample_landmark_detector: LandmarkDetector):
+    """
+    The process-pool path must yield the same accepted/excluded images, reasons,
+    and landmarks as the in-process path.
+    """
+    images_raw = read_images_from_folder(SAMPLE_IMAGES_DIR, recursive=False, show_progress=False)
+    cfg = FaceMovieConfig(
+        paths=PathsConfig(input_dir=SAMPLE_IMAGES_DIR, output_video=tmp_path / "ja_par.mp4", recursive=False),
+        person=PersonConfig(name="Jennifer Aniston"),
+        quality=QualityConfig(min_face_size_px=100, max_upscale_factor=3.0),
+    )
+    cfg.alignment.landmark_model_path = MODEL_PATH
+
+    serial = check_and_process_images(images_raw, cfg, landmark_detector=sample_landmark_detector, show_progress=False)
+
+    par_cfg = cfg.model_copy(update={"performance": PerformanceConfig(cpu_workers=3)})
+    parallel = check_and_process_images(images_raw, par_cfg, show_progress=False)
+
+    assert parallel.summary == serial.summary
+    assert [x.path for x in parallel.accepted] == [x.path for x in serial.accepted]
+    assert [(e.path, e.reason_code) for e in parallel.excluded] == [(e.path, e.reason_code) for e in serial.excluded]
+    assert [x.landmarks for x in parallel.accepted] == [x.landmarks for x in serial.accepted]
+    assert [x.qa_details for x in parallel.accepted] == [x.qa_details for x in serial.accepted]

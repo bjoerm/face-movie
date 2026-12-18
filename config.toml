@@ -10,9 +10,9 @@ name = "Jennifer Aniston" # Exakter Personenname aus den digiKam-Gesichts-Tags (
 width = 1200 # Videobreite in Pixeln.
 height = 1600 # Videohöhe in Pixeln.
 fps = 30 # Bildrate des Videos in Bildern pro Sekunde.
-seconds_per_photo = 0.3 # Vollständig sichtbare Standzeit pro Foto in Sekunden (ohne Überblendung).
+seconds_per_photo = 0.2 # Vollständig sichtbare Standzeit pro Foto in Sekunden (ohne Überblendung).
 transition = "crossfade" # Übergangsart zwischen zwei Fotos ("crossfade" oder "none").
-transition_seconds = 0.5 # Dauer der weichen Überblendung zwischen zwei Fotos in Sekunden.
+transition_seconds = 0.2 # Dauer der weichen Überblendung zwischen zwei Fotos in Sekunden.
 format = "mp4" # Ausgabe-Containerformat des Videos.
 codec = "libx264" # Verwendeter FFmpeg-Video-Codec für die Kodierung.
 
@@ -20,21 +20,27 @@ codec = "libx264" # Verwendeter FFmpeg-Video-Codec für die Kodierung.
 # "preserve": Originalfoto soweit wie möglich erhalten, freie Flächen unscharf auffüllen.
 # "face_crop": enger, auf das Zielgesicht zentrierter 16:9-Ausschnitt.
 mode = "preserve" # Bildgestaltungsmodus ("preserve" erhält das Foto, "face_crop" zoomt eng aufs Gesicht).
-background = "blurred" # Füllung freier Leinwandflächen in "preserve" ("blurred" weichgezeichnet oder "black" schwarz).
+background = "black" # Canvas fill behind the very first photo ("black" black or "blurred" soft self-fill).
+stack_previous_photos = true # Keep already rendered photos on the canvas instead of clearing it per photo.
+background_dim = 0.9 # Brightness factor of the accumulated background photos in each frame (0.0 black, 1.0 undimmed).
+photo_border_width = 20 # White frame outside each photo in output pixels (0 disables it).
 
 [alignment]
-face_margin = 0.25 # Zusätzlicher Randanteil um das Gesicht, damit Stirn und Kinn sichtbar bleiben.
+face_margin = 0.9 # Default 0.5. TODO rename this to focus_on_face. The closer this value is to 1, the more zoom is on the face. A value closer to 0 shows more of the original photo.
 save_aligned_images = false # Ausgerichtete Einzelbilder zusätzlich als PNG-Dateien speichern.
 save_debug_images = false # Kontrollbilder mit eingezeichneter digiKam-Region und Landmarks speichern.
 
 [quality]
 min_face_size_px = 75 # Mindestgröße (Breite und Höhe) der Gesichtsregion in Quellpixeln.
-max_upscale_factor = 1.5 # Max. Skalierungsfaktor vom Quell-Augenabstand zur Zielgröße (verhindert starkes Verpixeln).
+max_upscale_factor = 2 # Max. Skalierungsfaktor vom Quell-Augenabstand zur Zielgröße (verhindert starkes Verpixeln).
 check_visibility = true # Prüft Plausibilität der Landmarks sowie zu starke Kopfneigung/-drehung.
 check_blur = false # Aktiviert eine zusätzliche Schärfeprüfung des Gesichts per Laplacian-Varianz. # TODO Das ist noch nicht ganz gut und funktioniert bei alten scanned Images nicht gut.
 skip_similar_images = true # Überspringt nahezu identische Fotos innerhalb von 24 Stunden anhand des Aufnahmedatums.
-max_images_per_same_year = 10 # Begrenzt die maximale Anzahl akzeptierter Fotos pro Aufnahmejahr. Für unbegrenzt auf "none" setzen oder Zeile auskommentieren.
+max_images_per_same_year = 4 # Begrenzt die maximale Anzahl akzeptierter Fotos pro Aufnahmejahr. Für unbegrenzt auf "none" setzen oder Zeile auskommentieren.
 max_images_per_same_year_rule = "equal" # Auswahlregel bei Jahreslimit: "equal" verteilt möglichst gleichmäßig auf die 4 Quartale (mit Ausgleich aus anderen Quartalen), "random" wählt zufällig.
+
+[performance]
+cpu_workers = "auto" # Workerprocesses for the "Checking images" stage. "auto" uses all CPU cores but one (minimum 1); set a number like 4 to limit it, 1 runs single-threaded.
 
 [metadata]
 read_embedded_xmp = true # Liest direkt in den Bilddateien eingebettete XMP-Metadaten aus.

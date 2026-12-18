@@ -10,7 +10,7 @@ import pytest
 
 from pydantic import ValidationError
 
-from face_movie.check_images.check_images import check_and_process_images, evaluate_visibility
+from face_movie.check_images.check_images import check_and_process_images, evaluate_visibility, resolve_cpu_workers
 from face_movie.check_images.landmarks import FaceLandmarksResult
 from face_movie.generate_video.framing import (
     build_reference_landmarks,
@@ -23,7 +23,7 @@ from face_movie.generate_video.framing import (
 )
 from face_movie.generate_video.generate_video import compute_total_video_duration, sort_images_chronologically
 from face_movie.main import load_config
-from face_movie.pydantic_models.pydantic_models import FaceMovieConfig, FramingConfig, ImageRaw, ImageRefined, PersonConfig, QualityConfig
+from face_movie.pydantic_models.pydantic_models import FaceMovieConfig, FramingConfig, ImageRaw, ImageRefined, PerformanceConfig, PersonConfig, QualityConfig
 from tests.test_metadata import SAMPLE_MWG_XMP, _make_jpeg_bytes
 
 
@@ -372,6 +372,63 @@ def test_corrupted_image_handled(tmp_path: Path):
     res = check_and_process_images([ImageRaw(path=bad_path, image=bad_bytes)], cfg, landmark_detector=_NoopDetector())
     assert len(res.accepted) == 0
     assert res.excluded[0].reason_code == "decode_error"
+
+
+def test_cpu_workers_default_is_all_cores_but_one(tmp_path: Path):
+    import os
+
+    cfg = FaceMovieConfig(person=PersonConfig(name="Max Mustermann"))
+    assert cfg.performance.cpu_workers is None
+    assert resolve_cpu_workers(cfg) == max(1, (os.cpu_count() or 1) - 1)
+
+    # Explicit values are honoured, and 'auto'/'none' in TOML mean "all cores but one".
+    assert resolve_cpu_workers(cfg.model_copy(update={"performance": PerformanceConfig(cpu_workers=1)})) == 1
+    assert resolve_cpu_workers(cfg.model_copy(update={"performance": PerformanceConfig(cpu_workers=4)})) == 4
+
+    toml_file = tmp_path / "perf.toml"
+    toml_file.write_text('[person]\nname = "Test"\n[performance]\ncpu_workers = "auto"\n', encoding="utf-8")
+    assert load_config(toml_file).performance.cpu_workers is None
+
+    toml_file.write_text('[person]\nname = "Test"\n[performance]\ncpu_workers = 3\n', encoding="utf-8")
+    assert load_config(toml_file).performance.cpu_workers == 3
+
+    # Fewer than one worker is rejected.
+    with pytest.raises(ValidationError):
+        PerformanceConfig(cpu_workers=0)
+
+
+def test_litert_noise_filter_keeps_warnings(capfd):
+    import os
+
+    from face_movie.check_images.landmarks import _LITERT_NOISE_RE, _silence_litert_noise
+
+    noise = [
+        "INFO: [environment.cc:36] Creating LiteRT environment with options",
+        "INFO: INFO: INFO: [accelerator_registry.cc:54] RegisterAccelerator: ptr=000001F401C5E4D0, name=CpuAccelerator",
+        "[cpu_registry.cc:75] XNNPACK CPU accelerator registered.",
+        "INFO: Created TensorFlow Lite XNNPACK delegate for CPU.",
+        "INFO: [compiled_model.cc:1277] Flatbuffer model initialized directly from incoming litert model.",
+        "INFO: [accelerator_registry.cc:43] DestroyAccelerator: ptr=000001F2392297D0, name=CpuAccelerator",
+        "",
+    ]
+    for line in noise:
+        assert _LITERT_NOISE_RE.match(line), line
+
+    kept = [
+        "W [landmark_detector.cc:12] Failed to load model.",
+        "ERROR: something went wrong",
+        "Traceback (most recent call last):",
+    ]
+    for line in kept:
+        assert not _LITERT_NOISE_RE.match(line), line
+
+    # The context manager drops C++-level noise but re-emits anything else on stderr.
+    with _silence_litert_noise():
+        os.write(2, b"INFO: [cpu_registry.cc:75] XNNPACK CPU accelerator registered.\n")
+        os.write(2, b"W [foo.cc:1] real problem\n")
+    captured = capfd.readouterr().err
+    assert "W [foo.cc:1] real problem" in captured
+    assert "XNNPACK CPU accelerator registered" not in captured
 
 
 def test_chronological_sort_and_duration_math(tmp_path: Path):

@@ -30,7 +30,8 @@ Individual options can be overridden via CLI flags (e.g., `uv run face-movie --p
 
 ## Configuration & Prerequisites
 
-- All configuration options are documented inline in [`config.toml`](config.toml).
+- All configuration options are documented inline in [`config.toml`](config.toml). The `[framing]` section controls the canvas: previous photos stay on the canvas behind the current one (`stack_previous_photos`, `background_dim`) and each photo gets a white frame (`photo_border_width`, `0` disables it).
+- **Performance:** The `[performance]` section controls how many worker processes the CPU-bound `[alignment]`/QA stage (`Checking images`) uses. `cpu_workers = "auto"` (the default) spreads the work over all CPU cores but one; set a number such as `4` to limit it, or `1` to run single-threaded. The CLI flag `--cpu-workers` overrides the setting.
 - **digiKam metadata:** Photos must include a stored face region (embedded XMP or `.jpg.xmp`/`.xmp` sidecar) and a capture timestamp (EXIF/XMP). Set `[person].name` to the exact person name without any `People/` prefix.
 - **Output & report:** Alongside the rendered MP4, `output/report.json` records every accepted photo and the exact exclusion reason for skipped photos (e.g., `person_not_found`, `face_too_small`, `upscale_exceeded`, `similar_image`, `missing_timestamp_data`, `max_images_per_same_year_reached`).
 

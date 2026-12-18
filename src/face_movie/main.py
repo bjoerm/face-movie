@@ -11,7 +11,7 @@ from typing import Any
 
 from pydantic import ValidationError
 
-from face_movie.check_images.check_images import CheckResult, check_and_process_images
+from face_movie.check_images.check_images import CheckResult, check_and_process_images, resolve_cpu_workers
 from face_movie.generate_video.generate_video import compute_total_video_duration, create_face_movie, sort_images_chronologically
 from face_movie.pydantic_models.pydantic_models import FaceMovieConfig
 from face_movie.read_images.read_images import read_images_from_folder
@@ -127,6 +127,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--mode", choices=["preserve", "face_crop"], default=None, help="Override framing.mode from TOML.")
     parser.add_argument("--min-face-size", type=int, default=None, help="Override quality.min_face_size_px from TOML.")
     parser.add_argument("--check-visibility", action=argparse.BooleanOptionalAction, default=None, help="Enable/disable quality.check_visibility.")
+    parser.add_argument("--cpu-workers", type=int, default=None, help="Override performance.cpu_workers (number of worker processes for image checking).")
     return parser
 
 
@@ -152,9 +153,15 @@ def main(argv: list[str] | None = None) -> int:
         config.quality.min_face_size_px = args.min_face_size
     if args.check_visibility is not None:
         config.quality.check_visibility = args.check_visibility
+    if args.cpu_workers is not None:
+        if args.cpu_workers < 1:
+            print("Configuration error: --cpu-workers must be at least 1.", file=sys.stderr)
+            return 1
+        config.performance.cpu_workers = args.cpu_workers
 
     print(f"Target person : {config.person.name}")
     print(f"Input folder  : {config.paths.input_dir} (recursive={config.paths.recursive})")
+    print(f"CPU workers   : {resolve_cpu_workers(config)}")
 
     try:
         images_raw = read_images_from_folder(config.paths.input_dir, recursive=config.paths.recursive)

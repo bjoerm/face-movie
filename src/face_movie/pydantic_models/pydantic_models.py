@@ -111,6 +111,27 @@ class QualityConfig(BaseModel):
         return v
 
 
+class PerformanceConfig(BaseModel):
+    """CPU parallelization settings for the image checking stage."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    cpu_workers: int | None = Field(
+        default=None,
+        ge=1,
+        description="Worker processes for 'Checking images'. None/'auto' means all CPU cores but one (minimum 1); 1 runs single-threaded.",
+    )
+
+    @field_validator("cpu_workers", mode="before")
+    @classmethod
+    def validate_cpu_workers(cls, v: Any) -> int | None:
+        if v is None:
+            return None
+        if isinstance(v, str) and v.strip().lower() in {"auto", "none", "null", ""}:
+            return None
+        return v
+
+
 class MetadataConfig(BaseModel):
     """Metadata reading and reporting settings."""
 
@@ -133,6 +154,7 @@ class FaceMovieConfig(BaseModel):
     framing: FramingConfig = Field(default_factory=FramingConfig)
     alignment: AlignmentConfig = Field(default_factory=AlignmentConfig)
     quality: QualityConfig = Field(default_factory=QualityConfig)
+    performance: PerformanceConfig = Field(default_factory=PerformanceConfig)
     metadata: MetadataConfig = Field(default_factory=MetadataConfig)
 
 

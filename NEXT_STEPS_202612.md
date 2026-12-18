@@ -3,8 +3,12 @@
 * Verändere dies dahin, dass beim ersten Foto mit einem schwarzen Hintergrund gestartet wird. Anschließend werden die Fotos einfach gestapelt im Video. Sprich, man sieht im Hintergrund vielleicht noch Teile eines oder mehrerer vorheriger Fotos.
 * Jedes Foto bekommt außen einen kleinen weißen Rahmen. Vielleicht so 10 Pixel. Das aber auch als option in der option.toml in den Einstellungen setzen mit der Möglichkeit hier 0 Pixel zu wählen.
 
-# Is checking images parallized?
+=> Done
+
+# Is checking images parallized? (Added via Qwen 3.8 Flash Next Code on 2026-12-17)
 Der Teil "Checking images" dauert aktuell recht lange. Schaue bitte, ob das schon mehrere CPU-Kerne nutzt. Wenn nicht, dann bitte einbauen. Default alle bis auf einen CPU-Kern nutzen. Wenn nur ein CPU-Kern verfügbar ist, dann halt nur einen.
+
+=> Done: The stage now runs in worker processes (`[performance] cpu_workers`, default `auto` = all cores but one, `--cpu-workers` override). On the 2199-image input folder it dropped from 204 s to 39 s with identical results.
 
 # Import from digikam 
 Kannst du die ZUSÄTZLICHE Möglichkeit einbauen, dass man die Digikam Datenbank nimmt und in dieser nach dem in der config.toml angegebenen Personentag sucht. Und die entsprechenden Pfade zu den einzelnen Bildern übernimmt als Quelle für das Programm? Dann würde man sich das Kopieren in den input Ordner ersparen und dieses Programm direkt von der Quelle lesen. Dies aber nicht für raw-Dateien nutzen (wie .arw oder andere). Hierzu einen Hinweis in die config.toml.
@@ -24,7 +28,7 @@ Stelle Fragen, wenn etwas unklar ist.
 * Gibt es Codeteile, die nicht mehr benötigt werden?
 
 # Englisch
-Bitte ändere die deutschen Stellen in der config.toml und anderen Stellen im Code auf Englisch.
+Bitte ändere die deutschen Stellen in der config.toml und anderen Stellen im Code auf Englisch. Ändere von den .md-Dateien nur die README.md. Lasse die anderen Markdowndateien in Ruhe.
 
 # Misc
 * Erkläre in der pyproject.toml besser, was der Parameter face_margin macht.

@@ -160,6 +160,9 @@ max_upscale_factor = 1.25
 check_visibility = true
 check_blur = false
 
+[performance]
+cpu_workers = "auto" # Worker processes for the "Checking images" stage. "auto" uses all CPU cores but one (minimum 1); set a number like 4 to limit it, 1 runs single-threaded.
+
 [metadata]
 read_embedded_xmp = true
 read_xmp_sidecars = true
