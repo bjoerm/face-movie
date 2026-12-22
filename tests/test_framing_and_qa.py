@@ -21,7 +21,7 @@ from face_movie.generate_video.framing import (
     render_photo_layer,
     render_stacked_frame,
 )
-from face_movie.generate_video.generate_video import compute_total_video_duration, sort_images_chronologically
+from face_movie.generate_video.generate_video import build_video_filename, compute_total_video_duration, sort_images_chronologically
 from face_movie.main import load_config
 from face_movie.pydantic_models.pydantic_models import FaceMovieConfig, FramingConfig, ImageRaw, ImageRefined, PerformanceConfig, PersonConfig, QualityConfig
 from tests.test_metadata import SAMPLE_MWG_XMP, _make_jpeg_bytes
@@ -309,8 +309,8 @@ def test_skip_similar_images_within_24h(tmp_path: Path):
     assert len(res_off.accepted) == 4
 
 
-def test_max_images_per_same_year_equal_and_random(tmp_path: Path):
-    from face_movie.check_images.check_images import apply_yearly_limit
+def test_max_images_per_same_quarter_equal_and_random(tmp_path: Path):
+    from face_movie.check_images.check_images import apply_quarter_limit
 
     def _make_refined(name: str, dt: datetime) -> ImageRefined:
         p = tmp_path / name
@@ -334,29 +334,34 @@ def test_max_images_per_same_year_equal_and_random(tmp_path: Path):
     img_2022 = _make_refined("2022_0.jpg", datetime(2022, 5, 1))
     all_imgs = imgs_2021 + [img_2022]
 
-    kept_eq, ex_eq = apply_yearly_limit(all_imgs, limit=8, rule="equal")
-    kept_2021 = [x for x in kept_eq if x.creation_date.year == 2021]
-    assert len(kept_2021) == 8
+    # Each quarter is capped on its own: a sparse quarter keeps everything it has.
+    kept_eq, ex_eq = apply_quarter_limit(all_imgs, limit=3, rule="equal")
+    assert len([x for x in kept_eq if x.path.name.startswith("q1_")]) == 1
+    assert len([x for x in kept_eq if x.path.name.startswith("q3_")]) == 3
+    assert len([x for x in kept_eq if x.path.name.startswith("q4_")]) == 3
     assert any(x.path.name == "2022_0.jpg" for x in kept_eq)
-    assert any(x.path.name == "q1_0.jpg" for x in kept_2021)
-    assert len(ex_eq) == 3
-    assert all(e.reason_code == "max_images_per_same_year_reached" for e in ex_eq)
+    assert len(kept_eq) == 8
+    assert len(ex_eq) == 4
+    assert all(e.reason_code == "max_images_per_same_quarter_reached" for e in ex_eq)
+    assert all(e.details["quarter_total"] == 5 for e in ex_eq)
 
-    kept_rnd, ex_rnd = apply_yearly_limit(all_imgs, limit=6, rule="random")
-    assert len([x for x in kept_rnd if x.creation_date.year == 2021]) == 6
-    assert len(ex_rnd) == 5
-    assert all(e.reason_code == "max_images_per_same_year_reached" for e in ex_rnd)
+    kept_rnd, ex_rnd = apply_quarter_limit(all_imgs, limit=2, rule="random")
+    assert len([x for x in kept_rnd if x.path.name.startswith("q1_")]) == 1
+    assert len([x for x in kept_rnd if x.path.name.startswith("q3_")]) == 2
+    assert len([x for x in kept_rnd if x.path.name.startswith("q4_")]) == 2
+    assert len(ex_rnd) == 6
+    assert all(e.reason_code == "max_images_per_same_quarter_reached" for e in ex_rnd)
 
 
-def test_max_images_per_same_year_none_in_toml(tmp_path: Path):
+def test_max_images_per_same_quarter_none_in_toml(tmp_path: Path):
     toml_file = tmp_path / "cfg.toml"
     toml_file.write_text(
-        '[person]\nname = "Test"\n[quality]\nmax_images_per_same_year = "none"\nmax_images_per_same_year_rule = "random"\n',
+        '[person]\nname = "Test"\n[quality]\nmax_images_per_same_quarter = "none"\nmax_images_per_same_quarter_rule = "random"\n',
         encoding="utf-8",
     )
     cfg = load_config(toml_file)
-    assert cfg.quality.max_images_per_same_year is None
-    assert cfg.quality.max_images_per_same_year_rule == "random"
+    assert cfg.quality.max_images_per_same_quarter is None
+    assert cfg.quality.max_images_per_same_quarter_rule == "random"
 
 
 def test_corrupted_image_handled(tmp_path: Path):
@@ -460,6 +465,24 @@ def test_chronological_sort_and_duration_math(tmp_path: Path):
     assert compute_total_video_duration(1, 1.0, "crossfade", 0.3) == 1.0
     assert abs(compute_total_video_duration(3, 1.0, "crossfade", 0.3) - 3.6) < 1e-9
     assert abs(compute_total_video_duration(3, 1.0, "none", 0.3) - 3.0) < 1e-9
+
+
+def test_generated_video_filename():
+    """'<YYYYMMDD> - <first name> (<x>sec) Face Movie.mp4' with the run date and whole seconds."""
+    assert build_video_filename("Jennifer Aniston", 75.0, run_date=datetime(2026, 12, 21).date()) == "20261221 - Jennifer (75sec) Face Movie.mp4"
+
+    # Only the given name of a 'Firstname Lastname' face tag is used; single-token tags stay as they are.
+    assert build_video_filename("Cher", 0.4, run_date=datetime(2026, 1, 5).date()) == "20260105 - Cher (0sec) Face Movie.mp4"
+
+    # Seconds are rounded to whole numbers.
+    assert build_video_filename("Jean-Marie Le Pen", 87.6, run_date=datetime(2026, 12, 21).date()) == "20261221 - Jean-Marie (88sec) Face Movie.mp4"
+
+    # Characters a Windows file name cannot carry are dropped, umlauts survive.
+    assert build_video_filename('Fo<>"bar Baz', 10.0, run_date=datetime(2026, 12, 21).date()) == "20261221 - Fo bar (10sec) Face Movie.mp4"
+    assert build_video_filename("Müller", 10.0, run_date=datetime(2026, 12, 21).date()) == "20261221 - Müller (10sec) Face Movie.mp4"
+
+    # A name without a usable token falls back to the date only.
+    assert build_video_filename('""', 10.0, run_date=datetime(2026, 12, 21).date()) == "20261221 (10sec) Face Movie.mp4"
 
 
 def test_invalid_config_errors(tmp_path: Path):

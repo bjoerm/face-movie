@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ctypes
+import logging
 import os
 import sqlite3
 import xml.etree.ElementTree as ET
@@ -16,6 +17,9 @@ from tqdm import tqdm
 
 from face_movie.pydantic_models.pydantic_models import ImageRaw
 from face_movie.read_images.metadata import normalize_person_name
+from face_movie.read_images.read_images import SUPPORTED_EXTENSIONS
+
+logger = logging.getLogger(__name__)
 
 
 def _get_windows_drive_uuids() -> dict[str, Path]:
@@ -117,7 +121,10 @@ def read_images_from_digikam_db(
 ) -> List[ImageRaw]:
     """
     Query digiKam's SQLite database strictly read-only for images tagged with person_name,
-    close the database immediately to avoid locking, and load the matching image files from disk.
+    close the database immediately, and return path-only records without loading photo bytes.
+
+    The photo files are read once later, by the 'Checking images' stage, so a large library
+    neither doubles its disk I/O nor has to fit into memory here.
     """
     if not db_path.is_file():
         raise FileNotFoundError(f"digiKam database not found: '{db_path}'")
@@ -159,6 +166,7 @@ def read_images_from_digikam_db(
                 a.relativePath,
                 i.name,
                 ii.creationDate,
+                ii.rating,
                 itp.value
             FROM ImageTags it
             JOIN Images i ON i.id = it.imageid
@@ -184,49 +192,57 @@ def read_images_from_digikam_db(
     grouped: dict[int, dict] = {}
     regions_by_img: dict[int, list[tuple[int, int, int, int]]] = defaultdict(list)
 
-    for img_id, root_id, rel_path, filename, creation_str, rect_xml in rows:
+    for img_id, root_id, rel_path, filename, creation_str, rating_raw, rect_xml in rows:
         if img_id not in grouped:
             grouped[img_id] = {
                 "root_id": root_id,
                 "rel_path": rel_path or "",
                 "filename": filename,
                 "creation_date": _parse_db_datetime(creation_str),
+                "rating": rating_raw if isinstance(rating_raw, int) else None,
             }
         rect = parse_digikam_rect_xml(rect_xml) if rect_xml else None
         if rect is not None:
             regions_by_img[img_id].append(rect)
 
-    records: list[tuple[Path, tuple[int, int, int, int] | None, bool, datetime | None]] = []
+    records: list[tuple[Path, tuple[int, int, int, int] | None, bool, datetime | None, int | None]] = []
+    skipped_unsupported = 0
     for img_id, info in grouped.items():
         root_dir = album_roots.get(info["root_id"])
         if root_dir is None:
             continue
         rel = info["rel_path"].strip("/\\")
         file_path = (root_dir / rel / info["filename"]) if rel else (root_dir / info["filename"])
+        if file_path.suffix.lower() not in SUPPORTED_EXTENSIONS:
+            skipped_unsupported += 1
+            continue
         regs = regions_by_img.get(img_id, [])
         ambiguous = len(regs) > 1
         db_region = regs[0] if len(regs) == 1 else None
-        records.append((file_path, db_region, ambiguous, info["creation_date"]))
+        records.append((file_path, db_region, ambiguous, info["creation_date"], info["rating"]))
+
+    if skipped_unsupported and show_progress:
+        tqdm.write(f"Skipped {skipped_unsupported} unsupported files (RAW/video) from the digiKam database.")
 
     records.sort(key=lambda r: str(r[0]).lower())
 
     images: List[ImageRaw] = []
-    for file_path, db_region, ambiguous, db_dt in tqdm(
-        records, desc="Reading digiKam DB images", unit="img", disable=not show_progress
-    ):
-        try:
-            image_bytes = file_path.read_bytes()
-            images.append(
-                ImageRaw(
-                    path=file_path,
-                    image=image_bytes,
-                    db_face_region=db_region,
-                    db_ambiguous_region=ambiguous,
-                    db_creation_date=db_dt,
-                )
-            )
-        except OSError as exc:
-            tqdm.write(f"Error reading image {file_path}: {exc}")
+    missing_files = 0
+    for file_path, db_region, ambiguous, db_dt, db_rating in records:
+        if not file_path.is_file():
+            missing_files += 1
             continue
+        images.append(
+            ImageRaw(
+                path=file_path,
+                db_face_region=db_region,
+                db_ambiguous_region=ambiguous,
+                db_creation_date=db_dt,
+                db_rating=db_rating,
+            )
+        )
+
+    if missing_files and show_progress:
+        tqdm.write(f"Skipped {missing_files} database entries whose file is missing on disk.")
 
     return images

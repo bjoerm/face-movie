@@ -12,9 +12,11 @@ from typing import Any
 from pydantic import ValidationError
 
 from face_movie.check_images.check_images import CheckResult, check_and_process_images, resolve_cpu_workers
-from face_movie.generate_video.generate_video import compute_total_video_duration, create_face_movie, sort_images_chronologically
+from face_movie.generate_video.generate_video import build_video_filename, compute_total_video_duration, create_face_movie, sort_images_chronologically
 from face_movie.pydantic_models.pydantic_models import FaceMovieConfig
 from face_movie.read_images.digikam_db import read_images_from_digikam_db
+from face_movie.read_images.digikam_schema import DigiKamDatabaseError, validate_digikam_database
+from face_movie.read_images.digikam_temp_db import default_temp_dir, temporary_digikam_database
 from face_movie.read_images.read_images import read_images_from_folder
 
 
@@ -25,10 +27,7 @@ def _resolve_relative_path(base_dir: Path, path: Path) -> Path:
 def load_config(config_path: Path) -> FaceMovieConfig:
     """Load and validate TOML configuration, resolving relative paths against config_path.parent."""
     if not config_path.is_file():
-        raise FileNotFoundError(
-            f"Configuration file not found: '{config_path}'. "
-            "Provide a valid path via --config or create config.toml in the project root."
-        )
+        raise FileNotFoundError(f"Configuration file not found: '{config_path}'. Provide a valid path via --config or create config.toml in the project root.")
 
     try:
         with open(config_path, "rb") as f:
@@ -43,7 +42,7 @@ def load_config(config_path: Path) -> FaceMovieConfig:
 
     base_dir = config_path.resolve().parent
     cfg.paths.input_dir = _resolve_relative_path(base_dir, cfg.paths.input_dir)
-    cfg.paths.output_video = _resolve_relative_path(base_dir, cfg.paths.output_video)
+    cfg.paths.output_dir = _resolve_relative_path(base_dir, cfg.paths.output_dir)
     if cfg.paths.digikam_db_path is not None:
         cfg.paths.digikam_db_path = _resolve_relative_path(base_dir, cfg.paths.digikam_db_path)
     if cfg.paths.digikam_album_root is not None:
@@ -68,6 +67,8 @@ def write_report(result: CheckResult, config: FaceMovieConfig) -> Path:
             "accepted": result.summary.accepted,
             "excluded_by_reason": result.summary.excluded_by_reason,
             "missing_date_count": result.summary.missing_date_count,
+            "checked": result.summary.checked,
+            "skipped_by_sampling": result.summary.skipped_by_sampling,
         },
         "accepted": [
             {
@@ -106,6 +107,8 @@ def print_summary(result: CheckResult, dry_run: bool = False) -> None:
     print(f"Person matched    : {s.person_matched}")
     print(f"Accepted          : {s.accepted}")
     print(f"Missing date tags : {s.missing_date_count}")
+    if s.skipped_by_sampling:
+        print(f"Checked / skipped : {s.checked} opened, {s.skipped_by_sampling} never read (quarter sampling)")
     if s.excluded_by_reason:
         print("Excluded by reason:")
         for reason, count in sorted(s.excluded_by_reason.items()):
@@ -130,7 +133,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--input-dir", type=Path, default=None, help="Override paths.input_dir from TOML.")
     parser.add_argument("--input-source", choices=["folder", "digikam_db"], default=None, help="Override paths.input_source from TOML.")
     parser.add_argument("--digikam-db", type=Path, default=None, help="Override paths.digikam_db_path from TOML (digiKam SQLite database file).")
-    parser.add_argument("--output-video", type=Path, default=None, help="Override paths.output_video from TOML.")
+    parser.add_argument("--output-dir", type=Path, default=None, help="Override paths.output_dir from TOML (directory for the generated MP4).")
     parser.add_argument("--mode", choices=["preserve", "face_crop"], default=None, help="Override framing.mode from TOML.")
     parser.add_argument("--min-face-size", type=int, default=None, help="Override quality.min_face_size_px from TOML.")
     parser.add_argument("--check-visibility", action=argparse.BooleanOptionalAction, default=None, help="Enable/disable quality.check_visibility.")
@@ -152,8 +155,8 @@ def main(argv: list[str] | None = None) -> int:
         config.person.name = " ".join(args.person.split())
     if args.input_dir is not None:
         config.paths.input_dir = args.input_dir
-    if args.output_video is not None:
-        config.paths.output_video = args.output_video
+    if args.output_dir is not None:
+        config.paths.output_dir = args.output_dir
     if args.mode is not None:
         config.framing.mode = args.mode
     if args.min_face_size is not None:
@@ -174,8 +177,7 @@ def main(argv: list[str] | None = None) -> int:
     if config.paths.input_source == "digikam_db":
         if config.paths.digikam_db_path is None:
             print(
-                "Configuration error: paths.input_source = \"digikam_db\" needs paths.digikam_db_path "
-                "(or --digikam-db) pointing at the digiKam SQLite database.",
+                'Configuration error: paths.input_source = "digikam_db" needs paths.digikam_db_path (or --digikam-db) pointing at the digiKam SQLite database.',
                 file=sys.stderr,
             )
             return 1
@@ -186,17 +188,20 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         if config.paths.input_source == "digikam_db":
-            images_raw = read_images_from_digikam_db(
-                config.paths.digikam_db_path,
-                config.person.name,
-                album_root_override=config.paths.digikam_album_root,
-            )
+            validate_digikam_database(config.paths.digikam_db_path)
+            temp_db_dir = default_temp_dir(args.config.resolve().parent)
+            with temporary_digikam_database(config.paths.digikam_db_path, temp_db_dir) as db_copy:
+                images_raw = read_images_from_digikam_db(
+                    db_copy,
+                    config.person.name,
+                    album_root_override=config.paths.digikam_album_root,
+                )
         else:
             images_raw = read_images_from_folder(config.paths.input_dir, recursive=config.paths.recursive)
     except (FileNotFoundError, NotADirectoryError) as exc:
         print(f"Input error: {exc}", file=sys.stderr)
         return 1
-    except RuntimeError as exc:
+    except (DigiKamDatabaseError, RuntimeError) as exc:
         print(f"Database error: {exc}", file=sys.stderr)
         return 1
 
@@ -225,9 +230,11 @@ def main(argv: list[str] | None = None) -> int:
         config.video.transition,
         config.video.transition_seconds,
     )
-    print(f"\nRendering {len(result.accepted)} images -> {config.paths.output_video} ({expected_duration:.2f}s @ {config.video.fps} fps)...")
+    # Build the name once here so the printed path and the written file can never differ.
+    out_path = config.paths.output_dir / build_video_filename(config.person.name, expected_duration)
+    print(f"\nRendering {len(result.accepted)} images -> {out_path} ({expected_duration:.2f}s @ {config.video.fps} fps)...")
     try:
-        out_path = create_face_movie(result.accepted, config)
+        out_path = create_face_movie(result.accepted, config, output_path=out_path)
     except RuntimeError as exc:
         print(f"Video error: {exc}", file=sys.stderr)
         return 1

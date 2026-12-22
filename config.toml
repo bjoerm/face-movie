@@ -1,7 +1,7 @@
 [paths]
 input_source = "digikam_db" # Quelle for the photos: "folder" reads input_dir, "digikam_db" queries the digiKam SQLite database.
 input_dir = "./input" # Ordner mit den Eingabefotos.
-output_video = "./output/face_movie.mp4" # Zieldatei für das erzeugte MP4-Video.
+output_dir = "./output" # Folder for the rendered MP4. The file name is generated: "YYYYMMDD - <first name> (<x>sec) Face Movie.mp4".
 recursive = true # Unterordner von input_dir ebenfalls nach Fotos durchsuchen.
 # Only used when input_source = "digikam_db". The database is opened strictly read-only (mode=ro + query_only),
 # so digiKam can stay open at the same time without any table locks.
@@ -17,9 +17,9 @@ name = "Jennifer Aniston" # Exakter Personenname aus den digiKam-Gesichts-Tags (
 width = 1200 # Videobreite in Pixeln.
 height = 1600 # Videohöhe in Pixeln.
 fps = 30 # Bildrate des Videos in Bildern pro Sekunde.
-seconds_per_photo = 0.3 # Vollständig sichtbare Standzeit pro Foto in Sekunden (ohne Überblendung).
+seconds_per_photo = 0.05  # Default: 0.3 Vollständig sichtbare Standzeit pro Foto in Sekunden (ohne Überblendung).
 transition = "crossfade" # Übergangsart zwischen zwei Fotos ("crossfade" oder "none").
-transition_seconds = 0.2 # Dauer der weichen Überblendung zwischen zwei Fotos in Sekunden.
+transition_seconds = 0.025 # Default: 0.2. Dauer der weichen Überblendung zwischen zwei Fotos in Sekunden.
 format = "mp4" # Ausgabe-Containerformat des Videos.
 codec = "libx264" # Verwendeter FFmpeg-Video-Codec für die Kodierung.
 
@@ -43,8 +43,9 @@ max_upscale_factor = 2 # Max. Skalierungsfaktor vom Quell-Augenabstand zur Zielg
 check_visibility = true # Prüft Plausibilität der Landmarks sowie zu starke Kopfneigung/-drehung.
 check_blur = false # Aktiviert eine zusätzliche Schärfeprüfung des Gesichts per Laplacian-Varianz. # TODO Das ist noch nicht ganz gut und funktioniert bei alten scanned Images nicht gut.
 skip_similar_images = true # Überspringt nahezu identische Fotos innerhalb von 24 Stunden anhand des Aufnahmedatums.
-max_images_per_same_year = 4 # Begrenzt die maximale Anzahl akzeptierter Fotos pro Aufnahmejahr. Für unbegrenzt auf "none" setzen oder Zeile auskommentieren.
-max_images_per_same_year_rule = "equal" # Auswahlregel bei Jahreslimit: "equal" verteilt möglichst gleichmäßig auf die 4 Quartale (mit Ausgleich aus anderen Quartalen), "random" wählt zufällig.
+pick_high_rated_images = true # In "digikam_db" mode: Prefer digiKam star ratings 4/5 when sampling the photos to check; the rest of the quarter quota is filled with random unrated or low-rated (1-3 stars) photos.
+max_images_per_same_quarter = 10 # Begrenzt die maximale Anzahl akzeptierter Fotos pro Aufnahmequartale (calendar quarter). For unbegrenzt auf "none" set or comment out the line. In "digikam_db" mode this also limits how many photos per quarter are read and checked at all, so photos the cap would discard anyway are never opened.
+max_images_per_same_quarter_rule = "equal" # Selection rule per quarter: "equal" keeps evenly spaced photos over the quarter, "random" picks randomly.
 
 [performance]
 cpu_workers = "auto" # Workerprocesses for the "Checking images" stage. "auto" uses all CPU cores but one (minimum 1); set a number like 4 to limit it, 1 runs single-threaded.

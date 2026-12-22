@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import date
 from pathlib import Path
 
 import cv2
@@ -38,7 +39,7 @@ def test_end_to_end_pipeline_with_sample_images(tmp_path: Path, sample_landmark_
     """
     assert SAMPLE_IMAGES_DIR.exists(), "tests/sample_images directory not found"
     cfg = FaceMovieConfig(
-        paths=PathsConfig(input_dir=SAMPLE_IMAGES_DIR, output_video=tmp_path / "face_movie_test.mp4", recursive=False),
+        paths=PathsConfig(input_dir=SAMPLE_IMAGES_DIR, output_dir=tmp_path, recursive=False),
         person=PersonConfig(name="Jennifer Aniston"),
     )
     cfg.alignment.landmark_model_path = MODEL_PATH
@@ -103,7 +104,7 @@ def test_end_to_end_pipeline_with_sample_images(tmp_path: Path, sample_landmark_
 def test_stacked_background_and_border_in_rendered_frames(tmp_path: Path, sample_landmark_detector: LandmarkDetector):
     """With stacking enabled, later frames keep earlier photos and every photo gets a white frame."""
     cfg = FaceMovieConfig(
-        paths=PathsConfig(input_dir=SAMPLE_IMAGES_DIR, output_video=tmp_path / "stacked.mp4", recursive=False),
+        paths=PathsConfig(input_dir=SAMPLE_IMAGES_DIR, output_dir=tmp_path, recursive=False),
         person=PersonConfig(name="Jennifer Aniston"),
         quality=QualityConfig(min_face_size_px=100, max_upscale_factor=3.0),
         framing=FramingConfig(mode="preserve", background="black", stack_previous_photos=True, background_dim=0.75, photo_border_width=4),
@@ -144,7 +145,7 @@ def test_jennifer_aniston_all_seven_images_chronological(tmp_path: Path, sample_
     (including multi-person photos) are accepted, sorted 2008..2013, and rendered.
     """
     cfg = FaceMovieConfig(
-        paths=PathsConfig(input_dir=SAMPLE_IMAGES_DIR, output_video=tmp_path / "ja_all.mp4", recursive=False),
+        paths=PathsConfig(input_dir=SAMPLE_IMAGES_DIR, output_dir=tmp_path, recursive=False),
         person=PersonConfig(name="Jennifer Aniston"),
         quality=QualityConfig(min_face_size_px=100, max_upscale_factor=3.0),
     )
@@ -168,11 +169,38 @@ def test_jennifer_aniston_all_seven_images_chronological(tmp_path: Path, sample_
     assert out_video is not None and out_video.is_file() and out_video.stat().st_size > 0
 
 
+def test_rendered_video_uses_generated_file_name(tmp_path: Path, sample_landmark_detector: LandmarkDetector):
+    """Without an explicit output_path the MP4 lands in output_dir under '<YYYYMMDD> - Jennifer (<x>sec) Face Movie.mp4'."""
+    cfg = FaceMovieConfig(
+        paths=PathsConfig(input_dir=SAMPLE_IMAGES_DIR, output_dir=tmp_path / "out", recursive=False),
+        person=PersonConfig(name="Jennifer Aniston"),
+        quality=QualityConfig(min_face_size_px=100, max_upscale_factor=3.0),
+    )
+    cfg.alignment.landmark_model_path = MODEL_PATH
+    cfg.video.width = 640
+    cfg.video.height = 360
+    cfg.video.seconds_per_photo = 1.0
+    cfg.video.transition = "none"
+    cfg.video.transition_seconds = 0.0
+
+    images_raw = read_images_from_folder(cfg.paths.input_dir, recursive=False, show_progress=False)
+    result = check_and_process_images(images_raw, cfg, landmark_detector=sample_landmark_detector, show_progress=False)
+    assert len(result.accepted) == 7
+
+    produced = create_face_movie(result.accepted, cfg)
+    assert produced is not None
+
+    # 7 photos x 1.0 s, no crossfade -> 7 seconds; the date is the run date.
+    assert produced.parent == tmp_path / "out"
+    assert produced.name == f"{date.today():%Y%m%d} - Jennifer (7sec) Face Movie.mp4"
+    assert produced.is_file() and produced.stat().st_size > 0
+
+
 def test_single_worker_creates_its_own_detector(tmp_path: Path, sample_landmark_detector: LandmarkDetector):
     """cpu_workers=1 must stay in-process and still build its own detector when none is injected."""
     images_raw = read_images_from_folder(SAMPLE_IMAGES_DIR, recursive=False, show_progress=False)
     cfg = FaceMovieConfig(
-        paths=PathsConfig(input_dir=SAMPLE_IMAGES_DIR, output_video=tmp_path / "ja_1w.mp4", recursive=False),
+        paths=PathsConfig(input_dir=SAMPLE_IMAGES_DIR, output_dir=tmp_path, recursive=False),
         person=PersonConfig(name="Jennifer Aniston"),
         quality=QualityConfig(min_face_size_px=100, max_upscale_factor=3.0),
         performance=PerformanceConfig(cpu_workers=1),
@@ -191,7 +219,7 @@ def test_parallel_checking_matches_serial(tmp_path: Path, sample_landmark_detect
     """
     images_raw = read_images_from_folder(SAMPLE_IMAGES_DIR, recursive=False, show_progress=False)
     cfg = FaceMovieConfig(
-        paths=PathsConfig(input_dir=SAMPLE_IMAGES_DIR, output_video=tmp_path / "ja_par.mp4", recursive=False),
+        paths=PathsConfig(input_dir=SAMPLE_IMAGES_DIR, output_dir=tmp_path, recursive=False),
         person=PersonConfig(name="Jennifer Aniston"),
         quality=QualityConfig(min_face_size_px=100, max_upscale_factor=3.0),
     )

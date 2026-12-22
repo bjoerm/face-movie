@@ -172,3 +172,5 @@ cython_debug/
 
 /input/
 /output/
+/temp/
+/digikam_db_temp/
