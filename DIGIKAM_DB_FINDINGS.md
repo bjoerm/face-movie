@@ -50,8 +50,8 @@ Extension histogram over all 131182 rows of `ImageInformation`:
 | `.m4a` | 3 |
 | `.wmv`, `.cr3`, `.mp3`, `.xcf` | 1 each |
 
-For the configured person tag `<name hidden for privacy reasons>` (tag id 238, `status = 1 AND category = 1`) there are
-2001 images: `.jpg` 1290, `.png` 401, `.arw` 303, `.nef` 4 — roughly 15 % of her photos are RAW and
+For the configured person tag (person 1, `status = 1 AND category = 1`) there are
+2001 images: `.jpg` 1290, `.png` 401, `.arw` 303, `.nef` 4 — roughly 15 % of that person's photos are RAW and
 must be skipped, otherwise every RAW row turns into a failed decode.
 
 ## 4. Ratings (`ImageInformation.rating`)
@@ -62,7 +62,7 @@ Important: digiKam stores **`-1` and `0` both as "unrated"**, so a naive `rating
 right way to express "rated at all". For `<name hidden for privacy reasons>`: `-1` 837, `0` 1118, `3` 4, `4` 28, `5` 11.
 
 **Future idea:** a `[quality] min_rating` option that only accepts photos the user actually rated,
-which would cut the Renate set from 2001 to 43 hand-picked photos.
+which would cut the person 1 set from 2001 to 43 hand-picked photos.
 
 ## 5. Face regions (`ImageTagProperties`)
 
