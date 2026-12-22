@@ -75,6 +75,18 @@ def estimate_similarity_transform(
     return np.array([[cos_a, -sin_a, tx], [sin_a, cos_a, ty]], dtype=np.float32)
 
 
+def build_initial_canvas(
+    image_rgb: np.ndarray,
+    target_width: int,
+    target_height: int,
+    background: Literal["blurred", "black"],
+) -> np.ndarray:
+    """Build the canvas the first photo is drawn onto ('blurred' self-fill or plain black)."""
+    if background == "blurred":
+        return _build_blurred_background(image_rgb, target_width, target_height)
+    return np.zeros((target_height, target_width, 3), dtype=np.uint8)
+
+
 def _build_blurred_background(image_rgb: np.ndarray, target_width: int, target_height: int) -> np.ndarray:
     """Create an aspect-preserving cover-scaled, heavily blurred background of the same photo."""
     ih, iw = image_rgb.shape[:2]
@@ -93,22 +105,24 @@ def _build_blurred_background(image_rgb: np.ndarray, target_width: int, target_h
     return np.clip(blurred.astype(np.float32) * 0.85, 0, 255).astype(np.uint8)
 
 
-def render_aligned_frame(
+def render_photo_layer(
     image_rgb: np.ndarray,
     landmarks: dict[str, tuple[float, float]],
     target_width: int,
     target_height: int,
     mode: Literal["preserve", "face_crop"],
-    background: Literal["blurred", "black"],
     face_margin: float,
-) -> np.ndarray:
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """
-    Align image_rgb to the canonical face geometry and render onto (target_height, target_width, 3) RGB.
+    Warp image_rgb onto the output canvas.
+
+    Returns the similarity matrix, the warped RGB layer, and its coverage mask
+    (255 inside the source photo, 0 outside).
     """
     matrix = estimate_similarity_transform(landmarks, target_width, target_height, mode, face_margin)
     ih, iw = image_rgb.shape[:2]
 
-    fg = cv2.warpAffine(
+    layer = cv2.warpAffine(
         image_rgb,
         matrix,
         (target_width, target_height),
@@ -126,18 +140,130 @@ def render_aligned_frame(
         borderMode=cv2.BORDER_CONSTANT,
         borderValue=0,
     )
+    return matrix, layer, mask
+
+
+def _outward_normals(quad: np.ndarray) -> np.ndarray:
+    """Outward unit normals for each edge of a convex quad, in image coordinates."""
+    centroid = quad.mean(axis=0)
+    normals = np.empty_like(quad, dtype=np.float64)
+    count = len(quad)
+    for i in range(count):
+        edge = quad[(i + 1) % count] - quad[i]
+        length = float(np.linalg.norm(edge))
+        normal = np.array([edge[1], -edge[0]], dtype=np.float64) / max(length, 1e-9)
+        edge_mid = (quad[i] + quad[(i + 1) % count]) / 2.0
+        if float(np.dot(normal, edge_mid - centroid)) < 0.0:
+            normal = -normal
+        normals[i] = normal
+    return normals
+
+
+def expanded_photo_quad(
+    matrix: np.ndarray,
+    image_height: int,
+    image_width: int,
+    border_width: int,
+) -> np.ndarray:
+    """
+    Compute the photo's four canvas corners expanded outward by border_width pixels.
+
+    The transform is a similarity transform, so the warped photo is a rotated rectangle;
+    corners are offset along the miter bisector so the resulting frame has a constant
+    output-space width regardless of the photo's scale or roll.
+    """
+    corners = np.array(
+        [[0.0, 0.0], [float(image_width), 0.0], [float(image_width), float(image_height)], [0.0, float(image_height)]],
+        dtype=np.float64,
+    )
+    homogeneous = np.hstack([corners, np.ones((4, 1), dtype=np.float64)])
+    quad = homogeneous @ matrix.astype(np.float64).T
+
+    if border_width <= 0:
+        return quad
+
+    normals = _outward_normals(quad)
+    expanded = np.empty_like(quad)
+    for i in range(4):
+        n_prev = normals[(i - 1) % 4]
+        n_next = normals[i]
+        bisector = n_prev + n_next
+        if float(np.linalg.norm(bisector)) < 1e-9:
+            expanded[i] = quad[i] + n_next * float(border_width)
+            continue
+        bisector = bisector / float(np.linalg.norm(bisector))
+        cos_half_angle = float(np.dot(bisector, n_next))
+        expanded[i] = quad[i] + bisector * (float(border_width) / max(cos_half_angle, 1e-6))
+    return expanded
+
+
+def _fill_quad(canvas: np.ndarray, quad: np.ndarray, color: tuple[int, int, int]) -> None:
+    """Fill a convex quad on canvas in place."""
+    points = np.round(quad).astype(np.int32)
+    cv2.fillConvexPoly(canvas, points, color, lineType=cv2.LINE_AA)
+
+
+def _composite_layer(layer_rgb: np.ndarray, layer_mask: np.ndarray, base_rgb: np.ndarray) -> np.ndarray:
+    """Composite a warped photo layer over base_rgb using its coverage mask."""
+    alpha = (layer_mask.astype(np.float32) / 255.0)[..., None]
+    composited = layer_rgb.astype(np.float32) * alpha + base_rgb.astype(np.float32) * (1.0 - alpha)
+    return np.clip(composited, 0, 255).astype(np.uint8)
+
+
+def render_stacked_frame(
+    canvas_rgb: np.ndarray,
+    layer_rgb: np.ndarray,
+    layer_mask: np.ndarray,
+    quad: np.ndarray | None,
+    border_width: int,
+    background_dim: float,
+) -> tuple[np.ndarray, np.ndarray]:
+    """
+    Render one frame from the accumulated canvas plus the current photo layer.
+
+    Returns (frame, updated_canvas). The returned canvas keeps the accumulated photos at
+    full brightness, so background_dim is applied once per frame and never compounds
+    across photos.
+    """
+    # The current photo's own border stays at full brightness; only previously accumulated
+    # content is dimmed, so the dimming factor never compounds across photos.
+    frame = np.clip(canvas_rgb.astype(np.float32) * background_dim, 0, 255).astype(np.uint8)
+    if border_width > 0 and quad is not None:
+        _fill_quad(frame, quad, (255, 255, 255))
+
+    updated_canvas = canvas_rgb.copy()
+    if border_width > 0 and quad is not None:
+        _fill_quad(updated_canvas, quad, (255, 255, 255))
+
+    return _composite_layer(layer_rgb, layer_mask, frame), _composite_layer(layer_rgb, layer_mask, updated_canvas)
+
+
+def render_aligned_frame(
+    image_rgb: np.ndarray,
+    landmarks: dict[str, tuple[float, float]],
+    target_width: int,
+    target_height: int,
+    mode: Literal["preserve", "face_crop"],
+    background: Literal["blurred", "black"],
+    face_margin: float,
+    border_width: int = 0,
+) -> np.ndarray:
+    """
+    Align image_rgb to the canonical face geometry and render it onto a fresh
+    (target_height, target_width, 3) RGB background. Used when previous photos are
+    not stacked onto the canvas.
+    """
+    matrix, layer, mask = render_photo_layer(image_rgb, landmarks, target_width, target_height, mode, face_margin)
 
     if np.all(mask == 255):
-        return fg
+        return layer
 
-    if background == "blurred":
-        bg = _build_blurred_background(image_rgb, target_width, target_height)
-    else:
-        bg = np.zeros((target_height, target_width, 3), dtype=np.uint8)
+    frame = build_initial_canvas(image_rgb, target_width, target_height, background)
+    if border_width > 0:
+        quad = expanded_photo_quad(matrix, image_rgb.shape[0], image_rgb.shape[1], border_width)
+        _fill_quad(frame, quad, (255, 255, 255))
 
-    alpha = (mask.astype(np.float32) / 255.0)[..., None]
-    composited = fg.astype(np.float32) * alpha + bg.astype(np.float32) * (1.0 - alpha)
-    return np.clip(composited, 0, 255).astype(np.uint8)
+    return _composite_layer(layer, mask, frame)
 
 
 def render_debug_overlay(

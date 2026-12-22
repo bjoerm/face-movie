@@ -142,10 +142,13 @@ format = "mp4"
 codec = "libx264"
 
 [framing]
-# "preserve": Originalfoto soweit wie möglich erhalten, freie Flächen unscharf auffüllen.
+# "preserve": Originalfoto soweit wie möglich erhalten, free canvas areas filled by the stacked previous photos.
 # "face_crop": enger, auf das Zielgesicht zentrierter 16:9-Ausschnitt.
 mode = "preserve"
-background = "blurred"
+background = "black"
+stack_previous_photos = true
+background_dim = 0.75
+photo_border_width = 10
 
 [alignment]
 face_margin = 0.25
@@ -156,6 +159,9 @@ min_face_size_px = 180
 max_upscale_factor = 1.25
 check_visibility = true
 check_blur = false
+
+[performance]
+cpu_workers = "auto" # Worker processes for the "Checking images" stage. "auto" uses all CPU cores but one (minimum 1); set a number like 4 to limit it, 1 runs single-threaded.
 
 [metadata]
 read_embedded_xmp = true

@@ -3,8 +3,14 @@
 from __future__ import annotations
 
 import math
+import os
+import re
+import sys
+import tempfile
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Iterator
 
 import mediapipe as mp
 import numpy as np
@@ -45,6 +51,60 @@ class FaceLandmarksResult:
         }
 
 
+# MediaPipe/LiteRT logs its model-startup chatter from C++ straight to file descriptor 2,
+# so neither the logging module nor the usual log-level env variables can silence it.
+# The known INFO messages are listed here explicitly, which keeps real warnings and errors
+# visible. To see the original MediaPipe output again (e.g. while debugging landmark detection),
+# remove the `with _silence_litert_noise():` line in LandmarkDetector.__init__.
+_LITERT_NOISE_RE = re.compile(
+    r"^(?:INFO:\s*)*"
+    r"(?:"
+    r"(?:\[[\w.]+\.cc:\d+\]\s+)?"
+    r"(?:Creating LiteRT environment with options"
+    r"|RegisterAccelerator: ptr=[0-9A-Fa-f]+, name=\w+"
+    r"|DestroyAccelerator: ptr=[0-9A-Fa-f]+, name=\w+"
+    r"|XNNPACK CPU accelerator registered\."
+    r"|Flatbuffer model initialized directly from incoming litert model\."
+    r"|Created TensorFlow Lite XNNPACK delegate for CPU\.?"
+    r")"
+    r"|)$"
+)
+
+
+@contextmanager
+def _silence_litert_noise() -> Iterator[None]:
+    """Drop the known MediaPipe/LiteRT INFO lines that are written to stderr at C++ level."""
+    sys.stderr.flush()
+    real_stderr_fd = os.dup(2)
+    handle, capture_name = tempfile.mkstemp(prefix="litert_stderr_", suffix=".log")
+    try:
+        os.dup2(handle, 2)
+        yield
+    finally:
+        os.dup2(real_stderr_fd, 2)
+        os.close(handle)
+        os.close(real_stderr_fd)
+        try:
+            with open(capture_name, "r", encoding="utf-8", errors="replace") as capture:
+                captured = capture.read()
+            os.remove(capture_name)
+        except OSError:
+            return
+        for line in captured.splitlines():
+            if line.strip() and not _LITERT_NOISE_RE.match(line.strip()):
+                sys.stderr.write(line + "\n")
+        sys.stderr.flush()
+
+
+def ensure_landmark_model(model_path: Path) -> None:
+    """Fail fast in the parent process if the MediaPipe model file is missing."""
+    if not model_path.is_file():
+        raise FileNotFoundError(
+            f"MediaPipe FaceLandmarker model not found at '{model_path}'. "
+            "Please place 'face_landmarker.task' at alignment.landmark_model_path."
+        )
+
+
 class LandmarkDetector:
     """Wrapper around MediaPipe FaceLandmarker."""
 
@@ -61,10 +121,12 @@ class LandmarkDetector:
             output_face_blendshapes=False,
             output_facial_transformation_matrixes=False,
         )
-        self._landmarker = FaceLandmarker.create_from_options(options)
+        with _silence_litert_noise():
+            self._landmarker = FaceLandmarker.create_from_options(options)
 
     def close(self) -> None:
-        self._landmarker.close()
+        with _silence_litert_noise():
+            self._landmarker.close()
 
     def __enter__(self) -> LandmarkDetector:
         return self

@@ -22,6 +22,7 @@ dependencies = [
     "pillow",
     "pydantic",
     "scikit-image",
+    "sqlmodel>=0.0.51",
     "tqdm",
 ]
 

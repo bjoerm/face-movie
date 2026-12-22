@@ -16,7 +16,7 @@ class PathsConfig(BaseModel):
     input_dir: Path = Field(default=Path("./input"), description="Directory containing input photos.")
     digikam_db_path: Path | None = Field(default=None, description="Path to digiKam SQLite database (e.g. C:/digikam/digikam4.db), or None.")
     digikam_album_root: Path | None = Field(default=None, description="Optional override for the digiKam album root directory.")
-    output_video: Path = Field(default=Path("./output/face_movie.mp4"), description="Target MP4 output file path.")
+    output_dir: Path = Field(default=Path("./output"), description="Directory the rendered MP4 is written to.")
     recursive: bool = Field(default=True, description="Whether to scan input_dir recursively.")
 
     @field_validator("digikam_db_path", "digikam_album_root", mode="before")
@@ -61,12 +61,15 @@ class VideoConfig(BaseModel):
 
 
 class FramingConfig(BaseModel):
-    """Canvas framing and background fill configuration."""
+    """Canvas framing, background stacking, and photo border configuration."""
 
     model_config = ConfigDict(extra="forbid")
 
     mode: Literal["preserve", "face_crop"] = Field(default="preserve", description="Framing mode: 'preserve' keeps original photo; 'face_crop' zooms to 16:9 face crop.")
-    background: Literal["blurred", "black"] = Field(default="blurred", description="Background fill for uncovered canvas areas in 'preserve' mode.")
+    background: Literal["blurred", "black"] = Field(default="black", description="Canvas fill behind the first photo (also the fill for every photo when stack_previous_photos is false).")
+    stack_previous_photos: bool = Field(default=True, description="Keep already rendered photos on the canvas instead of clearing it for each photo.")
+    background_dim: float = Field(default=0.75, ge=0.0, le=1.0, description="Brightness factor applied to accumulated background photos in each rendered frame.")
+    photo_border_width: int = Field(default=10, ge=0, description="White frame drawn outside each photo, in output pixels (0 disables it).")
 
 
 class AlignmentConfig(BaseModel):
@@ -95,15 +98,37 @@ class QualityConfig(BaseModel):
     max_roll_deg: float = Field(default=35.0, gt=0.0, le=90.0, description="Maximum allowed head roll angle in degrees.")
     skip_similar_images: bool = Field(default=True, description="Skip near-duplicate images taken within 24 hours of an already accepted image.")
     similarity_threshold: float = Field(default=0.95, ge=0.0, le=1.0, description="Minimum normalized 32x32 grayscale correlation to treat two images within 24h as duplicates.")
-    max_images_per_same_year: int | None = Field(default=100, ge=1, description="Maximum number of accepted images per capture year, or None for unlimited.")
-    max_images_per_same_year_rule: Literal["equal", "random"] = Field(default="equal", description="Selection strategy when a year exceeds max_images_per_same_year: 'equal' across 4 quarters or 'random'.")
+    pick_high_rated_images: bool = Field(default=True, description="Prefer digiKam star ratings 4/5 when sampling the photos to check in 'digikam_db' mode; the rest of the quota is filled with random unrated/low-rated photos.")
+    max_images_per_same_quarter: int | None = Field(default=100, ge=1, description="Maximum number of accepted images per capture quarter (calendar quarter of the year), or None for unlimited. In 'digikam_db' mode this also limits how many photos per quarter are read and checked at all.")
+    max_images_per_same_quarter_rule: Literal["equal", "random"] = Field(default="equal", description="Selection strategy when a quarter exceeds max_images_per_same_quarter: 'equal' picks evenly spaced photos over the quarter, 'random' samples randomly.")
 
-    @field_validator("max_images_per_same_year", mode="before")
+    @field_validator("max_images_per_same_quarter", mode="before")
     @classmethod
-    def validate_max_images_per_same_year(cls, v: Any) -> int | None:
+    def validate_max_images_per_same_quarter(cls, v: Any) -> int | None:
         if v is None:
             return None
         if isinstance(v, str) and v.strip().lower() in {"none", "null", ""}:
+            return None
+        return v
+
+
+class PerformanceConfig(BaseModel):
+    """CPU parallelization settings for the image checking stage."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    cpu_workers: int | None = Field(
+        default=None,
+        ge=1,
+        description="Worker processes for 'Checking images'. None/'auto' means all CPU cores but one (minimum 1); 1 runs single-threaded.",
+    )
+
+    @field_validator("cpu_workers", mode="before")
+    @classmethod
+    def validate_cpu_workers(cls, v: Any) -> int | None:
+        if v is None:
+            return None
+        if isinstance(v, str) and v.strip().lower() in {"auto", "none", "null", ""}:
             return None
         return v
 
@@ -130,6 +155,7 @@ class FaceMovieConfig(BaseModel):
     framing: FramingConfig = Field(default_factory=FramingConfig)
     alignment: AlignmentConfig = Field(default_factory=AlignmentConfig)
     quality: QualityConfig = Field(default_factory=QualityConfig)
+    performance: PerformanceConfig = Field(default_factory=PerformanceConfig)
     metadata: MetadataConfig = Field(default_factory=MetadataConfig)
 
 
@@ -145,20 +171,37 @@ class FaceRegion(BaseModel):
 
 
 class ImageRaw(BaseModel):
-    """Raw image file reference and bytes."""
+    """Raw image file reference.
+
+    The source stages only resolve file paths; 'image' stays None and the bytes are read
+    by 'load_bytes()' inside the checking stage, so every photo file is read exactly once.
+    """
 
     path: Path
-    image: bytes
+    image: bytes | None = None
     db_face_region: tuple[int, int, int, int] | None = None
     db_ambiguous_region: bool = False
     db_creation_date: datetime | None = None
+    db_rating: int | None = None
+
+    def load_bytes(self) -> bytes:
+        """Return the already loaded bytes, or read the file once if they are missing."""
+        if self.image is not None:
+            return self.image
+        return self.path.read_bytes()
 
 
 class ImageRefined(BaseModel):
-    """Validated and metadata-enriched image ready for alignment and rendering."""
+    """Validated and metadata-enriched image ready for alignment and rendering.
+
+    The QA filters (near-duplicate detection, yearly limit) only need the path and the
+    metadata, so 'image' stays None until the record survives all filters. The bytes are
+    read once for the finally kept images, which keeps the discarded candidates off both
+    the clock and the memory.
+    """
 
     path: Path
-    image: bytes
+    image: bytes | None = None
     image_resolution: tuple[int, int]
     face_region: tuple[int, int, int, int]  # (x, y, width, height) in upright pixels
     face_resolution: tuple[int, int]
@@ -169,6 +212,12 @@ class ImageRefined(BaseModel):
     exif_orientation: int = 1
     landmarks: dict[str, tuple[float, float]] | None = None
     qa_details: dict[str, Any] = Field(default_factory=dict)
+
+    def load_bytes(self) -> bytes:
+        """Return the already loaded bytes, or read the file once if they are missing."""
+        if self.image is not None:
+            return self.image
+        return self.path.read_bytes()
 
 
 class ExcludedImage(BaseModel):

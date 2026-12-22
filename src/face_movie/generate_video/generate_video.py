@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from datetime import datetime
+import re
+from datetime import date, datetime
 from pathlib import Path
 from typing import List
 
@@ -11,7 +12,14 @@ import numpy as np
 from moviepy import VideoClip
 
 from face_movie.check_images.check_images import decode_upright_rgb
-from face_movie.generate_video.framing import render_aligned_frame, render_debug_overlay
+from face_movie.generate_video.framing import (
+    build_initial_canvas,
+    expanded_photo_quad,
+    render_aligned_frame,
+    render_photo_layer,
+    render_stacked_frame,
+    render_debug_overlay,
+)
 from face_movie.pydantic_models.pydantic_models import FaceMovieConfig, ImageRefined
 
 
@@ -48,16 +56,44 @@ def compute_total_video_duration(
     return num_images * seconds_per_photo + (num_images - 1) * transition_seconds
 
 
+def first_name(person_name: str) -> str:
+    """Return the given name of a face tag ("Jennifer Aniston" -> "Jennifer")."""
+    tokens = person_name.split()
+    return tokens[0] if tokens else ""
+
+
+def _sanitize_file_component(component: str) -> str:
+    """Replace characters a Windows file name cannot carry with a space and collapse the whitespace."""
+    cleaned = re.sub(r'[<>:"/\\|?*\u0000-\u001f]', " ", component)
+    cleaned = re.sub(r"\s+", " ", cleaned)
+    return cleaned.strip(" .")
+
+
+def build_video_filename(person_name: str, duration_seconds: float, run_date: date | None = None) -> str:
+    """
+    Build the output file name '<YYYYMMDD> - <first name> (<x>sec) Face Movie.mp4'.
+
+    The date is the run date - a face movie spans many capture years, so no single photo
+    date describes it - and <x> is the video length in whole seconds (75.4 s -> '75sec').
+    """
+    day = (run_date or date.today()).strftime("%Y%m%d")
+    first = _sanitize_file_component(first_name(person_name))
+    parts = [day, first] if first else [day]
+    seconds = int(round(max(duration_seconds, 0.0)))
+    return f"{' - '.join(parts)} ({seconds}sec) Face Movie.mp4"
+
+
 def create_face_movie(images: List[ImageRefined], config: FaceMovieConfig, output_path: Path | None = None) -> Path | None:
     """
     Align accepted images and render an MP4 video with chronological sorting and crossfades.
     Returns the output path if a video was created, or None if no images were provided.
+    Without an explicit 'output_path' the file name is derived from the person name and
+    the video duration inside 'config.paths.output_dir'.
     """
     if not images:
         print("No accepted images to generate video.")
         return None
 
-    target_output = output_path or config.paths.output_video
     sorted_images = sort_images_chronologically(images)
 
     tw = config.video.width
@@ -71,20 +107,46 @@ def create_face_movie(images: List[ImageRefined], config: FaceMovieConfig, outpu
     if save_debug:
         (config.alignment.aligned_images_dir / "debug").mkdir(parents=True, exist_ok=True)
 
+    stack_previous = config.framing.stack_previous_photos
+    border_width = config.framing.photo_border_width
+    canvas: np.ndarray | None = None
+
     for idx, img in enumerate(sorted_images):
-        rgb, _, _, _, _ = decode_upright_rgb(img.image)
+        rgb, _, _, _, _ = decode_upright_rgb(img.load_bytes())
         if not img.landmarks:
             raise ValueError(f"Missing landmarks for accepted image: {img.path}")
 
-        frame = render_aligned_frame(
-            rgb,
-            img.landmarks,
-            target_width=tw,
-            target_height=th,
-            mode=config.framing.mode,
-            background=config.framing.background,
-            face_margin=config.alignment.face_margin,
-        )
+        if stack_previous:
+            matrix, layer, mask = render_photo_layer(
+                rgb,
+                img.landmarks,
+                target_width=tw,
+                target_height=th,
+                mode=config.framing.mode,
+                face_margin=config.alignment.face_margin,
+            )
+            quad = expanded_photo_quad(matrix, rgb.shape[0], rgb.shape[1], border_width) if border_width > 0 else None
+            if canvas is None:
+                canvas = build_initial_canvas(rgb, tw, th, config.framing.background)
+            frame, canvas = render_stacked_frame(
+                canvas,
+                layer,
+                mask,
+                quad,
+                border_width=border_width,
+                background_dim=config.framing.background_dim,
+            )
+        else:
+            frame = render_aligned_frame(
+                rgb,
+                img.landmarks,
+                target_width=tw,
+                target_height=th,
+                mode=config.framing.mode,
+                background=config.framing.background,
+                face_margin=config.alignment.face_margin,
+                border_width=border_width,
+            )
         aligned_frames.append(frame)
 
         if save_aligned:
@@ -100,6 +162,9 @@ def create_face_movie(images: List[ImageRefined], config: FaceMovieConfig, outpu
     fade = config.video.transition_seconds if config.video.transition == "crossfade" else 0.0
     total_duration = compute_total_video_duration(len(aligned_frames), hold, config.video.transition, fade)
     cycle = hold + fade
+
+    # The duration is only known here, which is where the derived file name is built.
+    target_output = output_path or (config.paths.output_dir / build_video_filename(config.person.name, total_duration))
 
     def make_frame(t: float) -> np.ndarray:
         if len(aligned_frames) == 1 or fade <= 0.0:

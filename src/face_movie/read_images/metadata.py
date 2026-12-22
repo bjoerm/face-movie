@@ -265,6 +265,45 @@ def map_region_to_upright_pixels(
     return (ix1, iy1, pw, ph)
 
 
+def map_db_pixels_to_upright_pixels(
+    db_box: tuple[int, int, int, int],
+    raw_size: tuple[int, int],
+    upright_size: tuple[int, int],
+    exif_orientation: int,
+) -> tuple[int, int, int, int] | None:
+    """
+    Map a digiKam database 'tagRegion' box to upright pixel coordinates.
+
+    digiKam stores the box as absolute pixels of the *stored* (unrotated) image, so it is
+    normalized against raw_size, rotated with the EXIF orientation, and converted back to
+    pixels of the upright image. Returns None if the box is invalid or outside the image.
+    """
+    x, y, w, h = db_box
+    raw_w, raw_h = raw_size
+    up_w, up_h = upright_size
+    if raw_w <= 0 or raw_h <= 0 or w <= 0 or h <= 0:
+        return None
+
+    nx, ny, nw, nh = transform_normalized_box(x / raw_w, y / raw_h, w / raw_w, h / raw_h, exif_orientation)
+
+    x1 = nx * up_w
+    y1 = ny * up_h
+    x2 = (nx + nw) * up_w
+    y2 = (ny + nh) * up_h
+    if x2 <= 0 or y2 <= 0 or x1 >= up_w or y1 >= up_h:
+        return None
+
+    ix1 = max(0, int(round(x1)))
+    iy1 = max(0, int(round(y1)))
+    ix2 = min(up_w, int(round(x2)))
+    iy2 = min(up_h, int(round(y2)))
+    pw = ix2 - ix1
+    ph = iy2 - iy1
+    if pw <= 0 or ph <= 0:
+        return None
+    return (ix1, iy1, pw, ph)
+
+
 def collect_face_regions(
     image_path: Path,
     image_bytes: bytes,

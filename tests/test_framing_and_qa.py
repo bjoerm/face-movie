@@ -8,16 +8,22 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from face_movie.check_images.check_images import check_and_process_images, evaluate_visibility
+from pydantic import ValidationError
+
+from face_movie.check_images.check_images import check_and_process_images, evaluate_visibility, resolve_cpu_workers
 from face_movie.check_images.landmarks import FaceLandmarksResult
 from face_movie.generate_video.framing import (
     build_reference_landmarks,
     estimate_similarity_transform,
+    build_initial_canvas,
+    expanded_photo_quad,
     render_aligned_frame,
+    render_photo_layer,
+    render_stacked_frame,
 )
-from face_movie.generate_video.generate_video import compute_total_video_duration, sort_images_chronologically
+from face_movie.generate_video.generate_video import build_video_filename, compute_total_video_duration, sort_images_chronologically
 from face_movie.main import load_config
-from face_movie.pydantic_models.pydantic_models import FaceMovieConfig, ImageRaw, ImageRefined, PersonConfig, QualityConfig
+from face_movie.pydantic_models.pydantic_models import FaceMovieConfig, FramingConfig, ImageRaw, ImageRefined, PerformanceConfig, PersonConfig, QualityConfig
 from tests.test_metadata import SAMPLE_MWG_XMP, _make_jpeg_bytes
 
 
@@ -41,6 +47,99 @@ def test_preserve_vs_face_crop_and_blurred_background():
 
     frame_crop = render_aligned_frame(img, landmarks, 1920, 1080, mode="face_crop", background="blurred", face_margin=0.25)
     assert frame_crop.shape == (1080, 1920, 3)
+
+
+def _landmarks_at(face_x: float, face_y: float, eye_distance: float = 120.0) -> dict[str, tuple[float, float]]:
+    """Canonical 4-point landmarks for a face centred on (face_x, face_y) in source pixels."""
+    d = eye_distance
+    return {
+        "left_eye": (face_x - d / 2.0, face_y),
+        "right_eye": (face_x + d / 2.0, face_y),
+        "nose_tip": (face_x, face_y + 0.58 * d),
+        "mouth_center": (face_x, face_y + 1.12 * d),
+    }
+
+
+def test_stacked_background_keeps_previous_photo():
+    # Two photos whose warped quads only partially overlap on the canvas.
+    img_a = np.full((900, 600, 3), (200, 30, 30), dtype=np.uint8)
+    img_b = np.full((900, 600, 3), (30, 30, 200), dtype=np.uint8)
+
+    matrix_a, layer_a, mask_a = render_photo_layer(img_a, _landmarks_at(120.0, 300.0), 1920, 1080, mode="preserve", face_margin=0.25)
+    _, layer_b, mask_b = render_photo_layer(img_b, _landmarks_at(480.0, 300.0), 1920, 1080, mode="preserve", face_margin=0.25)
+
+    canvas = build_initial_canvas(img_a, 1920, 1080, "black")
+    quad_a = expanded_photo_quad(matrix_a, 900, 600, 10)
+    _, canvas = render_stacked_frame(canvas, layer_a, mask_a, quad_a, border_width=10, background_dim=0.75)
+    frame_b, _ = render_stacked_frame(canvas, layer_b, mask_b, None, border_width=0, background_dim=0.75)
+
+    # A pixel covered by photo A but not by photo B: dimmed red instead of black.
+    x, y = 1334, 532
+    assert mask_a[y, x] > 0 and mask_b[y, x] == 0
+    assert frame_b[y, x, 0] > 100
+    assert frame_b[y, x, 2] < 40
+
+    # The same pixel on a black canvas stays black, proving the value comes from photo A.
+    frame_b_on_black, _ = render_stacked_frame(
+        build_initial_canvas(img_a, 1920, 1080, "black"), layer_b, mask_b, None, border_width=0, background_dim=0.75
+    )
+    assert frame_b_on_black[y, x].sum() == 0
+
+
+def test_background_dim_does_not_compound():
+    img_a = np.full((900, 600, 3), (200, 30, 30), dtype=np.uint8)
+    img_b = np.full((900, 600, 3), (30, 200, 30), dtype=np.uint8)
+    img_c = np.full((900, 600, 3), (30, 30, 200), dtype=np.uint8)
+
+    matrix_a, layer_a, mask_a = render_photo_layer(img_a, _landmarks_at(120.0, 300.0), 1920, 1080, mode="preserve", face_margin=0.25)
+    _, layer_b, mask_b = render_photo_layer(img_b, _landmarks_at(480.0, 300.0), 1920, 1080, mode="preserve", face_margin=0.25)
+    _, layer_c, mask_c = render_photo_layer(img_c, _landmarks_at(300.0, 300.0), 1920, 1080, mode="preserve", face_margin=0.25)
+
+    x, y = 1334, 532  # covered by A only
+
+    canvas = build_initial_canvas(img_a, 1920, 1080, "black")
+    _, canvas = render_stacked_frame(canvas, layer_a, mask_a, None, border_width=0, background_dim=0.75)
+    frame_in_b, canvas = render_stacked_frame(canvas, layer_b, mask_b, None, border_width=0, background_dim=0.75)
+    frame_in_c, _ = render_stacked_frame(canvas, layer_c, mask_c, None, border_width=0, background_dim=0.75)
+
+    assert frame_in_b[y, x, 0] == frame_in_c[y, x, 0] > 0
+
+
+def test_photo_border_drawn_outside_photo():
+    img = np.full((900, 600, 3), (200, 30, 30), dtype=np.uint8)
+    landmarks = _landmarks_at(300.0, 300.0)
+
+    frame = render_aligned_frame(img, landmarks, 1920, 1080, mode="preserve", background="black", face_margin=0.25, border_width=10)
+    # Just outside the warped photo edge -> white frame; just inside -> photo colour.
+    assert tuple(int(v) for v in frame[500, 1252]) == (255, 255, 255)
+    assert tuple(int(v) for v in frame[500, 1240]) == (200, 30, 30)
+
+    frame_no_border = render_aligned_frame(img, landmarks, 1920, 1080, mode="preserve", background="black", face_margin=0.25, border_width=0)
+    assert frame_no_border[500, 1252].sum() == 0
+
+
+def test_photo_border_stacks_on_canvas():
+    img = np.full((900, 600, 3), (200, 30, 30), dtype=np.uint8)
+    matrix, layer, mask = render_photo_layer(img, _landmarks_at(300.0, 300.0), 1920, 1080, mode="preserve", face_margin=0.25)
+    quad = expanded_photo_quad(matrix, 900, 600, 10)
+
+    canvas = build_initial_canvas(img, 1920, 1080, "black")
+    _, canvas = render_stacked_frame(canvas, layer, mask, quad, border_width=10, background_dim=0.75)
+
+    # The border is stored at full brightness, so it stays visible (dimmed) under a later photo.
+    assert canvas[500, 1252, 0] == 255
+
+
+def test_framing_config_border_and_dim_bounds():
+    cfg = FaceMovieConfig(person=PersonConfig(name="Max Mustermann"), framing=FramingConfig(photo_border_width=0))
+    assert cfg.framing.photo_border_width == 0
+    assert cfg.framing.stack_previous_photos is True
+    assert cfg.framing.background == "black"
+
+    with pytest.raises(ValidationError):
+        FramingConfig(photo_border_width=-1)
+    with pytest.raises(ValidationError):
+        FramingConfig(background_dim=1.5)
 
 
 def test_similarity_transform_aligns_eyes_consistently():
@@ -210,8 +309,8 @@ def test_skip_similar_images_within_24h(tmp_path: Path):
     assert len(res_off.accepted) == 4
 
 
-def test_max_images_per_same_year_equal_and_random(tmp_path: Path):
-    from face_movie.check_images.check_images import apply_yearly_limit
+def test_max_images_per_same_quarter_equal_and_random(tmp_path: Path):
+    from face_movie.check_images.check_images import apply_quarter_limit
 
     def _make_refined(name: str, dt: datetime) -> ImageRefined:
         p = tmp_path / name
@@ -235,29 +334,34 @@ def test_max_images_per_same_year_equal_and_random(tmp_path: Path):
     img_2022 = _make_refined("2022_0.jpg", datetime(2022, 5, 1))
     all_imgs = imgs_2021 + [img_2022]
 
-    kept_eq, ex_eq = apply_yearly_limit(all_imgs, limit=8, rule="equal")
-    kept_2021 = [x for x in kept_eq if x.creation_date.year == 2021]
-    assert len(kept_2021) == 8
+    # Each quarter is capped on its own: a sparse quarter keeps everything it has.
+    kept_eq, ex_eq = apply_quarter_limit(all_imgs, limit=3, rule="equal")
+    assert len([x for x in kept_eq if x.path.name.startswith("q1_")]) == 1
+    assert len([x for x in kept_eq if x.path.name.startswith("q3_")]) == 3
+    assert len([x for x in kept_eq if x.path.name.startswith("q4_")]) == 3
     assert any(x.path.name == "2022_0.jpg" for x in kept_eq)
-    assert any(x.path.name == "q1_0.jpg" for x in kept_2021)
-    assert len(ex_eq) == 3
-    assert all(e.reason_code == "max_images_per_same_year_reached" for e in ex_eq)
+    assert len(kept_eq) == 8
+    assert len(ex_eq) == 4
+    assert all(e.reason_code == "max_images_per_same_quarter_reached" for e in ex_eq)
+    assert all(e.details["quarter_total"] == 5 for e in ex_eq)
 
-    kept_rnd, ex_rnd = apply_yearly_limit(all_imgs, limit=6, rule="random")
-    assert len([x for x in kept_rnd if x.creation_date.year == 2021]) == 6
-    assert len(ex_rnd) == 5
-    assert all(e.reason_code == "max_images_per_same_year_reached" for e in ex_rnd)
+    kept_rnd, ex_rnd = apply_quarter_limit(all_imgs, limit=2, rule="random")
+    assert len([x for x in kept_rnd if x.path.name.startswith("q1_")]) == 1
+    assert len([x for x in kept_rnd if x.path.name.startswith("q3_")]) == 2
+    assert len([x for x in kept_rnd if x.path.name.startswith("q4_")]) == 2
+    assert len(ex_rnd) == 6
+    assert all(e.reason_code == "max_images_per_same_quarter_reached" for e in ex_rnd)
 
 
-def test_max_images_per_same_year_none_in_toml(tmp_path: Path):
+def test_max_images_per_same_quarter_none_in_toml(tmp_path: Path):
     toml_file = tmp_path / "cfg.toml"
     toml_file.write_text(
-        '[person]\nname = "Test"\n[quality]\nmax_images_per_same_year = "none"\nmax_images_per_same_year_rule = "random"\n',
+        '[person]\nname = "Test"\n[quality]\nmax_images_per_same_quarter = "none"\nmax_images_per_same_quarter_rule = "random"\n',
         encoding="utf-8",
     )
     cfg = load_config(toml_file)
-    assert cfg.quality.max_images_per_same_year is None
-    assert cfg.quality.max_images_per_same_year_rule == "random"
+    assert cfg.quality.max_images_per_same_quarter is None
+    assert cfg.quality.max_images_per_same_quarter_rule == "random"
 
 
 def test_corrupted_image_handled(tmp_path: Path):
@@ -273,6 +377,63 @@ def test_corrupted_image_handled(tmp_path: Path):
     res = check_and_process_images([ImageRaw(path=bad_path, image=bad_bytes)], cfg, landmark_detector=_NoopDetector())
     assert len(res.accepted) == 0
     assert res.excluded[0].reason_code == "decode_error"
+
+
+def test_cpu_workers_default_is_all_cores_but_one(tmp_path: Path):
+    import os
+
+    cfg = FaceMovieConfig(person=PersonConfig(name="Max Mustermann"))
+    assert cfg.performance.cpu_workers is None
+    assert resolve_cpu_workers(cfg) == max(1, (os.cpu_count() or 1) - 1)
+
+    # Explicit values are honoured, and 'auto'/'none' in TOML mean "all cores but one".
+    assert resolve_cpu_workers(cfg.model_copy(update={"performance": PerformanceConfig(cpu_workers=1)})) == 1
+    assert resolve_cpu_workers(cfg.model_copy(update={"performance": PerformanceConfig(cpu_workers=4)})) == 4
+
+    toml_file = tmp_path / "perf.toml"
+    toml_file.write_text('[person]\nname = "Test"\n[performance]\ncpu_workers = "auto"\n', encoding="utf-8")
+    assert load_config(toml_file).performance.cpu_workers is None
+
+    toml_file.write_text('[person]\nname = "Test"\n[performance]\ncpu_workers = 3\n', encoding="utf-8")
+    assert load_config(toml_file).performance.cpu_workers == 3
+
+    # Fewer than one worker is rejected.
+    with pytest.raises(ValidationError):
+        PerformanceConfig(cpu_workers=0)
+
+
+def test_litert_noise_filter_keeps_warnings(capfd):
+    import os
+
+    from face_movie.check_images.landmarks import _LITERT_NOISE_RE, _silence_litert_noise
+
+    noise = [
+        "INFO: [environment.cc:36] Creating LiteRT environment with options",
+        "INFO: INFO: INFO: [accelerator_registry.cc:54] RegisterAccelerator: ptr=000001F401C5E4D0, name=CpuAccelerator",
+        "[cpu_registry.cc:75] XNNPACK CPU accelerator registered.",
+        "INFO: Created TensorFlow Lite XNNPACK delegate for CPU.",
+        "INFO: [compiled_model.cc:1277] Flatbuffer model initialized directly from incoming litert model.",
+        "INFO: [accelerator_registry.cc:43] DestroyAccelerator: ptr=000001F2392297D0, name=CpuAccelerator",
+        "",
+    ]
+    for line in noise:
+        assert _LITERT_NOISE_RE.match(line), line
+
+    kept = [
+        "W [landmark_detector.cc:12] Failed to load model.",
+        "ERROR: something went wrong",
+        "Traceback (most recent call last):",
+    ]
+    for line in kept:
+        assert not _LITERT_NOISE_RE.match(line), line
+
+    # The context manager drops C++-level noise but re-emits anything else on stderr.
+    with _silence_litert_noise():
+        os.write(2, b"INFO: [cpu_registry.cc:75] XNNPACK CPU accelerator registered.\n")
+        os.write(2, b"W [foo.cc:1] real problem\n")
+    captured = capfd.readouterr().err
+    assert "W [foo.cc:1] real problem" in captured
+    assert "XNNPACK CPU accelerator registered" not in captured
 
 
 def test_chronological_sort_and_duration_math(tmp_path: Path):
@@ -304,6 +465,24 @@ def test_chronological_sort_and_duration_math(tmp_path: Path):
     assert compute_total_video_duration(1, 1.0, "crossfade", 0.3) == 1.0
     assert abs(compute_total_video_duration(3, 1.0, "crossfade", 0.3) - 3.6) < 1e-9
     assert abs(compute_total_video_duration(3, 1.0, "none", 0.3) - 3.0) < 1e-9
+
+
+def test_generated_video_filename():
+    """'<YYYYMMDD> - <first name> (<x>sec) Face Movie.mp4' with the run date and whole seconds."""
+    assert build_video_filename("Jennifer Aniston", 75.0, run_date=datetime(2026, 12, 21).date()) == "20261221 - Jennifer (75sec) Face Movie.mp4"
+
+    # Only the given name of a 'Firstname Lastname' face tag is used; single-token tags stay as they are.
+    assert build_video_filename("Cher", 0.4, run_date=datetime(2026, 1, 5).date()) == "20260105 - Cher (0sec) Face Movie.mp4"
+
+    # Seconds are rounded to whole numbers.
+    assert build_video_filename("Jean-Marie Le Pen", 87.6, run_date=datetime(2026, 12, 21).date()) == "20261221 - Jean-Marie (88sec) Face Movie.mp4"
+
+    # Characters a Windows file name cannot carry are dropped, umlauts survive.
+    assert build_video_filename('Fo<>"bar Baz', 10.0, run_date=datetime(2026, 12, 21).date()) == "20261221 - Fo bar (10sec) Face Movie.mp4"
+    assert build_video_filename("Müller", 10.0, run_date=datetime(2026, 12, 21).date()) == "20261221 - Müller (10sec) Face Movie.mp4"
+
+    # A name without a usable token falls back to the date only.
+    assert build_video_filename('""', 10.0, run_date=datetime(2026, 12, 21).date()) == "20261221 (10sec) Face Movie.mp4"
 
 
 def test_invalid_config_errors(tmp_path: Path):
