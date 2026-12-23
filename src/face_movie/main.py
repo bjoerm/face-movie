@@ -17,6 +17,7 @@ from face_movie.pydantic_models.pydantic_models import FaceMovieConfig
 from face_movie.read_images.digikam_db import read_images_from_digikam_db
 from face_movie.read_images.digikam_schema import DigiKamDatabaseError, validate_digikam_database
 from face_movie.read_images.digikam_temp_db import default_temp_dir, temporary_digikam_database
+from face_movie.read_images.exclude_persons import filter_excluded_persons
 from face_movie.read_images.read_images import read_images_from_folder
 
 
@@ -53,19 +54,43 @@ def load_config(config_path: Path) -> FaceMovieConfig:
     return cfg
 
 
-def write_report(result: CheckResult, config: FaceMovieConfig) -> Path:
+def write_report(result: CheckResult, config: FaceMovieConfig, dropped_by_exclude: list[tuple[Path, list[str]]] | None = None) -> Path:
     """Write a JSON processing report with accepted and excluded image details."""
     report_path = config.metadata.report_path
     report_path.parent.mkdir(parents=True, exist_ok=True)
     sorted_accepted = sort_images_chronologically(result.accepted)
 
+    reason_counts = dict(result.summary.excluded_by_reason)
+    if dropped_by_exclude:
+        reason_counts["excluded_person_present"] = reason_counts.get("excluded_person_present", 0) + len(dropped_by_exclude)
+
+    excluded_entries = [
+        {
+            "path": str(ex.path),
+            "reason_code": ex.reason_code,
+            "reason_message": ex.reason_message,
+            "details": ex.details,
+        }
+        for ex in result.excluded
+    ]
+    for path, names in dropped_by_exclude or []:
+        excluded_entries.append(
+            {
+                "path": str(path),
+                "reason_code": "excluded_person_present",
+                "reason_message": "Photo also shows an explicitly excluded person.",
+                "details": {"excluded_persons": names},
+            }
+        )
+
     payload = {
         "person": config.person.name,
+        "exclude": config.person.exclude,
         "summary": {
             "total_found": result.summary.total_found,
             "person_matched": result.summary.person_matched,
             "accepted": result.summary.accepted,
-            "excluded_by_reason": result.summary.excluded_by_reason,
+            "excluded_by_reason": reason_counts,
             "missing_date_count": result.summary.missing_date_count,
             "checked": result.summary.checked,
             "skipped_by_sampling": result.summary.skipped_by_sampling,
@@ -85,15 +110,7 @@ def write_report(result: CheckResult, config: FaceMovieConfig) -> Path:
             }
             for img in sorted_accepted
         ],
-        "excluded": [
-            {
-                "path": str(ex.path),
-                "reason_code": ex.reason_code,
-                "reason_message": ex.reason_message,
-                "details": ex.details,
-            }
-            for ex in result.excluded
-        ],
+        "excluded": excluded_entries,
     }
     report_path.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
     return report_path
@@ -130,6 +147,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--config", type=Path, default=Path("config.toml"), help="Path to TOML configuration file.")
     parser.add_argument("--dry-run", action="store_true", help="Inspect metadata, regions, and QA without rendering video.")
     parser.add_argument("--person", type=str, default=None, help="Override person.name from TOML.")
+    parser.add_argument("--exclude-person", action="append", default=None, metavar="NAME", help="Exclude persons that must not share a photo with the target person. Repeat the flag for several names; overrides person.exclude from TOML.")
     parser.add_argument("--input-dir", type=Path, default=None, help="Override paths.input_dir from TOML.")
     parser.add_argument("--input-source", choices=["folder", "digikam_db"], default=None, help="Override paths.input_source from TOML.")
     parser.add_argument("--digikam-db", type=Path, default=None, help="Override paths.digikam_db_path from TOML (digiKam SQLite database file).")
@@ -153,6 +171,22 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.person is not None:
         config.person.name = " ".join(args.person.split())
+    if args.exclude_person is not None:
+        cleaned_exclude: list[str] = []
+        seen_exclude: set[str] = set()
+        for raw_name in args.exclude_person:
+            item = " ".join(raw_name.split())
+            if not item:
+                print("Configuration error: --exclude-person needs a non-empty name.", file=sys.stderr)
+                return 1
+            if item.casefold() in seen_exclude:
+                continue
+            seen_exclude.add(item.casefold())
+            cleaned_exclude.append(item)
+        if any(item.casefold() == config.person.name.casefold() for item in cleaned_exclude):
+            print("Configuration error: --exclude-person must not name the target person.", file=sys.stderr)
+            return 1
+        config.person.exclude = cleaned_exclude or None
     if args.input_dir is not None:
         config.paths.input_dir = args.input_dir
     if args.output_dir is not None:
@@ -174,6 +208,8 @@ def main(argv: list[str] | None = None) -> int:
         config.paths.digikam_db_path = args.digikam_db
 
     print(f"Target person : {config.person.name}")
+    if config.person.exclude:
+        print(f"Excludes      : {', '.join(config.person.exclude)}")
     if config.paths.input_source == "digikam_db":
         if config.paths.digikam_db_path is None:
             print(
@@ -186,6 +222,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"Input folder  : {config.paths.input_dir} (recursive={config.paths.recursive})")
     print(f"CPU workers   : {resolve_cpu_workers(config)}")
 
+    dropped_by_exclude: list[tuple[Path, list[str]]] = []
     try:
         if config.paths.input_source == "digikam_db":
             validate_digikam_database(config.paths.digikam_db_path)
@@ -194,10 +231,25 @@ def main(argv: list[str] | None = None) -> int:
                 images_raw = read_images_from_digikam_db(
                     db_copy,
                     config.person.name,
+                    excluded_names=config.person.exclude,
                     album_root_override=config.paths.digikam_album_root,
                 )
         else:
             images_raw = read_images_from_folder(config.paths.input_dir, recursive=config.paths.recursive)
+            if config.person.exclude:
+                # The checking stage owns the face-tag logic, so folder mode needs its own
+                # metadata-only pass here. Photo bytes are never kept on the records.
+                images_raw, dropped_by_exclude = filter_excluded_persons(
+                    images_raw,
+                    config.person.exclude,
+                    read_embedded_xmp=config.metadata.read_embedded_xmp,
+                    read_xmp_sidecars=config.metadata.read_xmp_sidecars,
+                )
+                if dropped_by_exclude:
+                    print(f"Excluded      : {len(dropped_by_exclude)} photos also showing an excluded person")
+                    if args.dry_run:
+                        for path, names in dropped_by_exclude:
+                            print(f"  - {path} | {', '.join(names)}")
     except (FileNotFoundError, NotADirectoryError) as exc:
         print(f"Input error: {exc}", file=sys.stderr)
         return 1
@@ -214,7 +266,7 @@ def main(argv: list[str] | None = None) -> int:
     print_summary(result, dry_run=args.dry_run)
 
     if config.metadata.save_report:
-        report_file = write_report(result, config)
+        report_file = write_report(result, config, dropped_by_exclude)
         print(f"Report saved to: {report_file}")
 
     if args.dry_run:

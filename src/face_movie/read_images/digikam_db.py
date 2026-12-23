@@ -118,10 +118,15 @@ def read_images_from_digikam_db(
     person_name: str,
     album_root_override: Path | None = None,
     show_progress: bool = True,
+    excluded_names: list[str] | None = None,
 ) -> List[ImageRaw]:
     """
     Query digiKam's SQLite database strictly read-only for images tagged with person_name,
     close the database immediately, and return path-only records without loading photo bytes.
+
+    'excluded_names' drops every photo that is also tagged with one of those persons, so the
+    target person never appears together with them. The decision is taken in SQL, which keeps
+    the excluded photos from ever being opened later on.
 
     The photo files are read once later, by the 'Checking images' stage, so a large library
     neither doubles its disk I/O nor has to fit into memory here.
@@ -130,6 +135,7 @@ def read_images_from_digikam_db(
         raise FileNotFoundError(f"digiKam database not found: '{db_path}'")
 
     target_norm = normalize_person_name(person_name)
+    excluded_norms = {normalize_person_name(name) for name in excluded_names if name and name.strip()} if excluded_names else set()
     uri = f"file:{db_path.resolve()}?mode=ro"
 
     try:
@@ -148,6 +154,20 @@ def read_images_from_digikam_db(
             return []
 
         placeholders = ",".join("?" for _ in matching_tag_ids)
+
+        # 1b. Find the tag IDs of the excluded persons and the image IDs they appear in
+        excluded_image_ids: set[int] = set()
+        if excluded_norms:
+            excluded_tag_ids = [tid for tid, tname in tags if tname and normalize_person_name(tname) in excluded_norms]
+            if excluded_tag_ids:
+                excluded_placeholders = ",".join("?" for _ in excluded_tag_ids)
+                excluded_image_ids = {
+                    row[0]
+                    for row in cur.execute(
+                        f"SELECT DISTINCT imageid FROM ImageTags WHERE tagid IN ({excluded_placeholders})",
+                        excluded_tag_ids,
+                    ).fetchall()
+                }
 
         # 2. Fetch album roots
         roots_raw = cur.execute("SELECT id, identifier, specificPath FROM AlbumRoots").fetchall()
@@ -192,7 +212,11 @@ def read_images_from_digikam_db(
     grouped: dict[int, dict] = {}
     regions_by_img: dict[int, list[tuple[int, int, int, int]]] = defaultdict(list)
 
+    excluded_by_person = len({row[0] for row in rows} & excluded_image_ids)
+
     for img_id, root_id, rel_path, filename, creation_str, rating_raw, rect_xml in rows:
+        if img_id in excluded_image_ids:
+            continue
         if img_id not in grouped:
             grouped[img_id] = {
                 "root_id": root_id,
@@ -220,6 +244,9 @@ def read_images_from_digikam_db(
         ambiguous = len(regs) > 1
         db_region = regs[0] if len(regs) == 1 else None
         records.append((file_path, db_region, ambiguous, info["creation_date"], info["rating"]))
+
+    if excluded_by_person and show_progress:
+        tqdm.write(f"Skipped {excluded_by_person} photos that also show an excluded person.")
 
     if skipped_unsupported and show_progress:
         tqdm.write(f"Skipped {skipped_unsupported} unsupported files (RAW/video) from the digiKam database.")

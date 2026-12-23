@@ -4,7 +4,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 
 class PathsConfig(BaseModel):
@@ -30,11 +30,15 @@ class PathsConfig(BaseModel):
 
 
 class PersonConfig(BaseModel):
-    """Target person selection."""
+    """Target person selection and persons that must not share a photo with it."""
 
     model_config = ConfigDict(extra="forbid")
 
     name: str = Field(description="Exact person name as stored in digiKam face tags.")
+    exclude: list[str] | None = Field(
+        default=None,
+        description="Names of persons that must not appear in the same photo as person.name. None or an empty list disables the check.",
+    )
 
     @field_validator("name")
     @classmethod
@@ -43,6 +47,29 @@ class PersonConfig(BaseModel):
         if not cleaned:
             raise ValueError("person.name must not be empty.")
         return cleaned
+
+    @field_validator("exclude")
+    @classmethod
+    def validate_exclude(cls, v: list[str] | None) -> list[str] | None:
+        if v is None:
+            return None
+        cleaned: list[str] = []
+        seen: set[str] = set()
+        for raw in v:
+            item = " ".join(raw.split())
+            if not item:
+                raise ValueError("person.exclude must not contain empty names.")
+            if item.casefold() in seen:
+                continue
+            seen.add(item.casefold())
+            cleaned.append(item)
+        return cleaned or None
+
+    @model_validator(mode="after")
+    def exclude_must_not_contain_name(self) -> "PersonConfig":
+        if self.exclude and any(item.casefold() == self.name.casefold() for item in self.exclude):
+            raise ValueError(f"person.exclude must not contain person.name ('{self.name}').")
+        return self
 
 
 class VideoConfig(BaseModel):
