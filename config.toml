@@ -12,6 +12,7 @@ digikam_album_root = "none" # Optional fixed root folder of the digiKam albums. 
 
 [person]
 name = "Jennifer Aniston" # Exakter Personenname aus den digiKam-Gesichts-Tags (ohne "People/"-Präfix).
+exclude = ["Max Mustermann"] # Default: []. Skip photos that also show one of these persons, so the target person never appears together with them.
 
 [video]
 width = 1200 # Videobreite in Pixeln.
