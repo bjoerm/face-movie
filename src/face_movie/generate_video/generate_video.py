@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+import time
 from datetime import date, datetime
 from pathlib import Path
 from typing import List
@@ -10,16 +11,15 @@ from typing import List
 import cv2
 import numpy as np
 from moviepy import VideoClip
+from tqdm import tqdm
 
-from face_movie.check_images.check_images import decode_upright_rgb
+from face_movie.check_images.check_images import resolve_cpu_workers
 from face_movie.generate_video.framing import (
-    build_initial_canvas,
-    expanded_photo_quad,
-    render_aligned_frame,
-    render_photo_layer,
+    render_frame_from_layer,
     render_stacked_frame,
-    render_debug_overlay,
 )
+from face_movie.generate_video.layers import prepare_photo_layers
+from face_movie.generate_video.timeline import TimelineOverlay
 from face_movie.pydantic_models.pydantic_models import FaceMovieConfig, ImageRefined
 
 
@@ -83,12 +83,26 @@ def build_video_filename(person_name: str, duration_seconds: float, run_date: da
     return f"{' - '.join(parts)} ({seconds}sec) Face Movie.mp4"
 
 
-def create_face_movie(images: List[ImageRefined], config: FaceMovieConfig, output_path: Path | None = None) -> Path | None:
+def _black_canvas(target_width: int, target_height: int) -> np.ndarray:
+    """Empty canvas used when the framing config asks for a black background."""
+    return np.zeros((target_height, target_width, 3), dtype=np.uint8)
+
+
+def create_face_movie(
+    images: List[ImageRefined],
+    config: FaceMovieConfig,
+    output_path: Path | None = None,
+    show_progress: bool = True,
+) -> Path | None:
     """
     Align accepted images and render an MP4 video with chronological sorting and crossfades.
     Returns the output path if a video was created, or None if no images were provided.
     Without an explicit 'output_path' the file name is derived from the person name and
     the video duration inside 'config.paths.output_dir'.
+
+    The stage is split into three reported sub-steps: the per-photo pre-processing (decode, EXIF upright,
+    rotate/scale onto the canvas) runs in worker processes, the canvas accumulation runs sequentially in the
+    caller, and the encoding runs in ffmpeg.
     """
     if not images:
         print("No accepted images to generate video.")
@@ -98,104 +112,139 @@ def create_face_movie(images: List[ImageRefined], config: FaceMovieConfig, outpu
 
     tw = config.video.width
     th = config.video.height
-    aligned_frames: List[np.ndarray] = []
+    border_width = config.framing.photo_border_width
+    stack_previous = config.framing.stack_previous_photos
 
     save_aligned = config.alignment.save_aligned_images
     save_debug = config.alignment.save_debug_images
+    debug_dir: Path | None = None
     if save_aligned or save_debug:
         config.alignment.aligned_images_dir.mkdir(parents=True, exist_ok=True)
     if save_debug:
-        (config.alignment.aligned_images_dir / "debug").mkdir(parents=True, exist_ok=True)
+        debug_dir = config.alignment.aligned_images_dir / "debug"
+        debug_dir.mkdir(parents=True, exist_ok=True)
 
-    stack_previous = config.framing.stack_previous_photos
-    border_width = config.framing.photo_border_width
+    workers = resolve_cpu_workers(config)
+    print(f"  [1/3] Preparing photo layers (decode, EXIF upright, rotate/scale onto the canvas) on {workers} worker process(es)...")
+    print(f"  [2/3] Compositing the {'stacked' if stack_previous else 'fresh'} canvas photo by photo (consumes the layers as they arrive)...")
+
+    aligned_frames: List[np.ndarray] = []
     canvas: np.ndarray | None = None
+    composite_s = 0.0
 
-    for idx, img in enumerate(sorted_images):
-        rgb, _, _, _, _ = decode_upright_rgb(img.load_bytes())
-        if not img.landmarks:
-            raise ValueError(f"Missing landmarks for accepted image: {img.path}")
+    # 'initial_canvas_for' decides for which photos the canvas behind the layer is built from the photo itself:
+    # only photo 0 when the canvas persists, every photo for a non-stacked 'blurred' background, otherwise never.
+    canvas_mode = "stacked_first" if stack_previous else ("all" if config.framing.background == "blurred" else "none")
+    loop_t0 = time.perf_counter()
+    with tqdm(total=len(sorted_images), desc="Compositing canvas", unit="photo", disable=not show_progress) as comp_bar:
+        for batch in prepare_photo_layers(
+            sorted_images,
+            config,
+            tw,
+            th,
+            debug_dir=debug_dir,
+            initial_canvas_for=canvas_mode,
+            show_progress=show_progress,
+        ):
+            for prepared in batch:
+                step_t0 = time.perf_counter()
+                if stack_previous:
+                    if canvas is None:
+                        canvas = prepared.initial_canvas if prepared.initial_canvas is not None else _black_canvas(tw, th)
+                    frame, canvas = render_stacked_frame(
+                        canvas,
+                        prepared.layer,
+                        prepared.mask,
+                        prepared.quad,
+                        border_width=border_width,
+                        background_dim=config.framing.background_dim,
+                    )
+                else:
+                    base = prepared.initial_canvas if prepared.initial_canvas is not None else _black_canvas(tw, th)
+                    frame = render_frame_from_layer(base, prepared.layer, prepared.mask, prepared.quad, border_width)
+                composite_s += time.perf_counter() - step_t0
 
-        if stack_previous:
-            matrix, layer, mask = render_photo_layer(
-                rgb,
-                img.landmarks,
-                target_width=tw,
-                target_height=th,
-                mode=config.framing.mode,
-                face_margin=config.alignment.face_margin,
-            )
-            quad = expanded_photo_quad(matrix, rgb.shape[0], rgb.shape[1], border_width) if border_width > 0 else None
-            if canvas is None:
-                canvas = build_initial_canvas(rgb, tw, th, config.framing.background)
-            frame, canvas = render_stacked_frame(
-                canvas,
-                layer,
-                mask,
-                quad,
-                border_width=border_width,
-                background_dim=config.framing.background_dim,
-            )
-        else:
-            frame = render_aligned_frame(
-                rgb,
-                img.landmarks,
-                target_width=tw,
-                target_height=th,
-                mode=config.framing.mode,
-                background=config.framing.background,
-                face_margin=config.alignment.face_margin,
-                border_width=border_width,
-            )
-        aligned_frames.append(frame)
+                aligned_frames.append(frame)
 
-        if save_aligned:
-            out_img = config.alignment.aligned_images_dir / f"{idx:04d}_{img.path.stem}.png"
-            cv2.imwrite(str(out_img), cv2.cvtColor(frame, cv2.COLOR_RGB2BGR))
+                if save_aligned:
+                    out_img = config.alignment.aligned_images_dir / f"{comp_bar.n:04d}_{sorted_images[comp_bar.n].path.stem}.png"
+                    cv2.imwrite(str(out_img), cv2.cvtColor(frame, cv2.COLOR_RGB2BGR))
 
-        if save_debug:
-            dbg = render_debug_overlay(rgb, img.face_region, img.landmarks)
-            out_dbg = config.alignment.aligned_images_dir / "debug" / f"{idx:04d}_{img.path.stem}_debug.png"
-            cv2.imwrite(str(out_dbg), cv2.cvtColor(dbg, cv2.COLOR_RGB2BGR))
+                comp_bar.update(1)
+
+    layer_s = time.perf_counter() - loop_t0 - composite_s
 
     hold = config.video.seconds_per_photo
     fade = config.video.transition_seconds if config.video.transition == "crossfade" else 0.0
     total_duration = compute_total_video_duration(len(aligned_frames), hold, config.video.transition, fade)
     cycle = hold + fade
 
+    # The timeline is driven by the capture dates resolved in the checking stage; 'sorted_images'
+    # is index-aligned with 'aligned_frames', so positions[i] belongs to aligned_frames[i].
+    timeline: TimelineOverlay | None = None
+    timeline_positions: list[float] = []
+    if config.timeline.enabled:
+        timeline = TimelineOverlay(config.timeline, tw, th, [img.creation_date for img in sorted_images])
+        timeline_positions = timeline.positions()
+
     # The duration is only known here, which is where the derived file name is built.
     target_output = output_path or (config.paths.output_dir / build_video_filename(config.person.name, total_duration))
+
+    # The timeline burns a marker into a frame, which is expensive, so the frame that a photo is displayed
+    # with is burned once and reused for every hold frame. Only the crossfade frames blend two raw aligned
+    # frames and burn the marker at the interpolated position.
+    _display_cache: tuple[int, np.ndarray] | None = None
+
+    def display_frame(idx: int) -> np.ndarray:
+        nonlocal _display_cache
+        if timeline is None:
+            return aligned_frames[idx]
+        if _display_cache is not None and _display_cache[0] == idx:
+            return _display_cache[1]
+        frame = aligned_frames[idx].copy()
+        timeline.apply(frame, timeline_positions[idx])
+        _display_cache = (idx, frame)
+        return frame
 
     def make_frame(t: float) -> np.ndarray:
         if len(aligned_frames) == 1 or fade <= 0.0:
             idx = min(int(t / hold), len(aligned_frames) - 1) if hold > 0 else 0
-            return aligned_frames[idx]
+            return display_frame(idx)
 
         idx = min(int(t / cycle), len(aligned_frames) - 1)
         local_t = t - idx * cycle
         if local_t <= hold or idx == len(aligned_frames) - 1:
-            return aligned_frames[idx]
+            return display_frame(idx)
 
         alpha = min(max((local_t - hold) / fade, 0.0), 1.0)
-        f1 = aligned_frames[idx].astype(np.float32)
-        f2 = aligned_frames[idx + 1].astype(np.float32)
-        return np.clip((1.0 - alpha) * f1 + alpha * f2, 0, 255).astype(np.uint8)
+        frame = cv2.addWeighted(aligned_frames[idx], 1.0 - alpha, aligned_frames[idx + 1], alpha, 0.0)
+        if timeline is not None:
+            # Slide the marker across the crossfade so it follows real time instead of jumping.
+            timeline.apply(frame, timeline_positions[idx] + (timeline_positions[idx + 1] - timeline_positions[idx]) * alpha)
+        return frame
 
     target_output.parent.mkdir(parents=True, exist_ok=True)
     clip = VideoClip(make_frame, duration=total_duration)
+    print(f"  [3/3] Encoding {total_duration:.2f}s @ {config.video.fps} fps with '{config.video.codec}' (preset '{config.video.encode_preset}')...")
+    encode_t0 = time.perf_counter()
     try:
         clip.write_videofile(
             str(target_output),
             fps=config.video.fps,
             codec=config.video.codec,
             audio=False,
-            preset="medium",
+            preset=config.video.encode_preset,
             ffmpeg_params=["-pix_fmt", "yuv420p"],
-            logger=None,
+            logger="bar" if show_progress else None,
         )
     except Exception as exc:
         raise RuntimeError(f"Failed to encode video '{target_output}' with codec '{config.video.codec}': {exc}") from exc
     finally:
         clip.close()
+
+    encode_s = time.perf_counter() - encode_t0
+    print(
+        f"  Render timings: layers {layer_s:.1f}s | canvas {composite_s:.1f}s | encode {encode_s:.1f}s | total {time.perf_counter() - loop_t0:.1f}s"
+    )
 
     return target_output

@@ -203,11 +203,83 @@ def _fill_quad(canvas: np.ndarray, quad: np.ndarray, color: tuple[int, int, int]
     cv2.fillConvexPoly(canvas, points, color, lineType=cv2.LINE_AA)
 
 
-def _composite_layer(layer_rgb: np.ndarray, layer_mask: np.ndarray, base_rgb: np.ndarray) -> np.ndarray:
-    """Composite a warped photo layer over base_rgb using its coverage mask."""
-    alpha = (layer_mask.astype(np.float32) / 255.0)[..., None]
-    composited = layer_rgb.astype(np.float32) * alpha + base_rgb.astype(np.float32) * (1.0 - alpha)
-    return np.clip(composited, 0, 255).astype(np.uint8)
+def _dim_lut(factor: float) -> np.ndarray:
+    """
+    256-entry uint8 table for dimming a canvas.
+
+    The values are truncated exactly like 'np.clip(canvas.astype(np.float32) * factor, 0, 255).astype(np.uint8)',
+    so a LUT lookup and the float multiply cannot differ by a single level.
+    """
+    return np.clip(np.arange(256, dtype=np.float32) * np.float32(factor), 0, 255).astype(np.uint8)
+
+
+def _quad_bbox(quad: np.ndarray, canvas_height: int, canvas_width: int, pad: int = 2) -> tuple[int, int, int, int]:
+    """Row/column window a quad occupies on the canvas, padded for warp anti-aliasing."""
+    x0 = max(0, int(np.floor(quad[:, 0].min())) - pad)
+    x1 = min(canvas_width, int(np.ceil(quad[:, 0].max())) + pad + 1)
+    y0 = max(0, int(np.floor(quad[:, 1].min())) - pad)
+    y1 = min(canvas_height, int(np.ceil(quad[:, 1].max())) + pad + 1)
+    return y0, y1, x0, x1
+
+
+def _mask_bbox(mask: np.ndarray) -> tuple[int, int, int, int] | None:
+    """Row/column window the coverage mask actually touches, or None when it covers nothing."""
+    rows = np.flatnonzero(mask.any(axis=1))
+    if rows.size == 0:
+        return None
+    cols = np.flatnonzero(mask.any(axis=0))
+    if cols.size == 0:
+        return None
+    return int(rows[0]), int(rows[-1]) + 1, int(cols[0]), int(cols[-1]) + 1
+
+
+def _composite_plan(layer_mask: np.ndarray, box: tuple[int, int, int, int] | None):
+    """
+    Pre-compute what a layer covers inside its bounding box, so one plan can be applied to several canvases.
+
+    Pixels with mask 255 are a plain copy of the layer and pixels with mask 0 keep the base untouched; only
+    the anti-aliased boundary (0 < mask < 255) needs the float blend. That is why the float32 pass over the
+    whole canvas of the naive implementation is not needed.
+    """
+    if box is None:
+        return None
+    y0, y1, x0, x1 = box
+    if y0 >= y1 or x0 >= x1:
+        return None
+    window = layer_mask[y0:y1, x0:x1]
+    inside = window == 255
+    edge = (window > 0) & (window < 255)
+    edge_points = np.nonzero(edge)
+    alpha = (window[edge].astype(np.float32) / 255.0)[..., None] if edge_points[0].size else None
+    return y0, y1, x0, x1, inside, edge_points, alpha
+
+
+def _apply_composite(base_rgb: np.ndarray, layer_rgb: np.ndarray, plan) -> None:
+    """Composite a warped photo layer over base_rgb in place using a pre-computed coverage plan."""
+    if plan is None:
+        return
+    y0, y1, x0, x1, inside, edge_points, alpha = plan
+    base_window = base_rgb[y0:y1, x0:x1]
+    layer_window = layer_rgb[y0:y1, x0:x1]
+    np.copyto(base_window, layer_window, where=inside[..., None])
+    if edge_points[0].size:
+        base_window[edge_points] = np.clip(
+            layer_window[edge_points].astype(np.float32) * alpha
+            + base_window[edge_points].astype(np.float32) * (1.0 - alpha),
+            0,
+            255,
+        ).astype(np.uint8)
+
+
+def _composite_plan_for(
+    layer_mask: np.ndarray,
+    quad: np.ndarray | None,
+    canvas_height: int,
+    canvas_width: int,
+):
+    """Coverage plan of a layer, limited to the window the quad (or the mask itself) occupies."""
+    box = _quad_bbox(quad, canvas_height, canvas_width) if quad is not None else _mask_bbox(layer_mask)
+    return _composite_plan(layer_mask, box)
 
 
 def render_stacked_frame(
@@ -227,15 +299,39 @@ def render_stacked_frame(
     """
     # The current photo's own border stays at full brightness; only previously accumulated
     # content is dimmed, so the dimming factor never compounds across photos.
-    frame = np.clip(canvas_rgb.astype(np.float32) * background_dim, 0, 255).astype(np.uint8)
+    canvas_height, canvas_width = canvas_rgb.shape[:2]
+    plan = _composite_plan_for(layer_mask, quad, canvas_height, canvas_width)
+
+    frame = cv2.LUT(canvas_rgb, _dim_lut(background_dim))
+    updated_canvas = canvas_rgb.copy()
+    if border_width > 0 and quad is not None:
+        _fill_quad(frame, quad, (255, 255, 255))
+        _fill_quad(updated_canvas, quad, (255, 255, 255))
+
+    _apply_composite(frame, layer_rgb, plan)
+    _apply_composite(updated_canvas, layer_rgb, plan)
+
+    return frame, updated_canvas
+
+
+def render_frame_from_layer(
+    base_rgb: np.ndarray,
+    layer_rgb: np.ndarray,
+    layer_mask: np.ndarray,
+    quad: np.ndarray | None,
+    border_width: int,
+) -> np.ndarray:
+    """
+    Draw one already warped photo layer (plus its optional white border) onto a copy of base_rgb.
+
+    Used by the render stage, where the layer was prepared in a worker process and only the canvas work is left.
+    """
+    frame = base_rgb.copy()
     if border_width > 0 and quad is not None:
         _fill_quad(frame, quad, (255, 255, 255))
 
-    updated_canvas = canvas_rgb.copy()
-    if border_width > 0 and quad is not None:
-        _fill_quad(updated_canvas, quad, (255, 255, 255))
-
-    return _composite_layer(layer_rgb, layer_mask, frame), _composite_layer(layer_rgb, layer_mask, updated_canvas)
+    _apply_composite(frame, layer_rgb, _composite_plan_for(layer_mask, quad, base_rgb.shape[0], base_rgb.shape[1]))
+    return frame
 
 
 def render_aligned_frame(
@@ -258,12 +354,9 @@ def render_aligned_frame(
     if np.all(mask == 255):
         return layer
 
-    frame = build_initial_canvas(image_rgb, target_width, target_height, background)
-    if border_width > 0:
-        quad = expanded_photo_quad(matrix, image_rgb.shape[0], image_rgb.shape[1], border_width)
-        _fill_quad(frame, quad, (255, 255, 255))
-
-    return _composite_layer(layer, mask, frame)
+    quad = expanded_photo_quad(matrix, image_rgb.shape[0], image_rgb.shape[1], border_width)
+    base = build_initial_canvas(image_rgb, target_width, target_height, background)
+    return render_frame_from_layer(base, layer, mask, quad, border_width)
 
 
 def render_debug_overlay(

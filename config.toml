@@ -12,17 +12,18 @@ digikam_album_root = "none" # Optional fixed root folder of the digiKam albums. 
 
 [person]
 name = "Jennifer Aniston" # Exakter Personenname aus den digiKam-Gesichts-Tags (ohne "People/"-Präfix).
-exclude = ["Max Mustermann"] # Default: []. Skip photos that also show one of these persons, so the target person never appears together with them.
+exclude = [] # Default: []. Skip photos that also show one of these persons, so the target person never appears together with them.
 
 [video]
 width = 1200 # Videobreite in Pixeln.
 height = 1600 # Videohöhe in Pixeln.
 fps = 30 # Bildrate des Videos in Bildern pro Sekunde.
-seconds_per_photo = 0.05  # Default: 0.3 Vollständig sichtbare Standzeit pro Foto in Sekunden (ohne Überblendung).
+seconds_per_photo = 0.3  # Default: 0.3 Vollständig sichtbare Standzeit pro Foto in Sekunden (ohne Überblendung).
 transition = "crossfade" # Übergangsart zwischen zwei Fotos ("crossfade" oder "none").
-transition_seconds = 0.025 # Default: 0.2. Dauer der weichen Überblendung zwischen zwei Fotos in Sekunden.
+transition_seconds = 0.2 # Default: 0.2. Dauer der weichen Überblendung zwischen zwei Fotos in Sekunden.
 format = "mp4" # Ausgabe-Containerformat des Videos.
 codec = "libx264" # Verwendeter FFmpeg-Video-Codec für die Kodierung.
+encode_preset = "medium" # libx264-Speedpreset ("ultrafast".."veryslow"). Höher presete = faster encoding, but larger file; "medium" is the libx264 default.
 
 [framing]
 # "preserve": Originalfoto soweit wie möglich erhalten, freie Flächen unscharf auffüllen.
@@ -34,7 +35,7 @@ background_dim = 0.9 # Brightness factor of the accumulated background photos in
 photo_border_width = 20 # White frame outside each photo in output pixels (0 disables it).
 
 [alignment]
-face_margin = 0.9 # Default 0.5. TODO rename this to focus_on_face. The closer this value is to 1, the more zoom is on the face. A value closer to 0 shows more of the original photo.
+face_margin = 0.9 # Default 0.5. The closer this value is to 1, the more zoom is on the face. A value closer to 0 shows more of the original photo.
 save_aligned_images = false # Ausgerichtete Einzelbilder zusätzlich als PNG-Dateien speichern.
 save_debug_images = false # Kontrollbilder mit eingezeichneter digiKam-Region und Landmarks speichern.
 
@@ -45,12 +46,34 @@ check_visibility = true # Prüft Plausibilität der Landmarks sowie zu starke Ko
 check_blur = false # Aktiviert eine zusätzliche Schärfeprüfung des Gesichts per Laplacian-Varianz. # TODO Das ist noch nicht ganz gut und funktioniert bei alten scanned Images nicht gut.
 skip_similar_images = true # Überspringt nahezu identische Fotos innerhalb von 24 Stunden anhand des Aufnahmedatums.
 pick_high_rated_images = true # In "digikam_db" mode: Prefer digiKam star ratings 4/5 when sampling the photos to check; the rest of the quarter quota is filled with random unrated or low-rated (1-3 stars) photos.
-max_images_per_same_quarter = 10 # Begrenzt die maximale Anzahl akzeptierter Fotos pro Aufnahmequartale (calendar quarter). For unbegrenzt auf "none" set or comment out the line. In "digikam_db" mode this also limits how many photos per quarter are read and checked at all, so photos the cap would discard anyway are never opened.
+max_images_per_same_quarter = 2 # Begrenzt die maximale Anzahl akzeptierter Fotos pro Aufnahmequartale (calendar quarter). For unbegrenzt auf "none" set or comment out the line. In "digikam_db" mode this also limits how many photos per quarter are read and checked at all, so photos the cap would discard anyway are never opened.
 max_images_per_same_quarter_rule = "equal" # Selection rule per quarter: "equal" keeps evenly spaced photos over the quarter, "random" picks randomly.
 
 [performance]
-cpu_workers = "auto" # Workerprocesses for the "Checking images" stage. "auto" uses all CPU cores but one (minimum 1); set a number like 4 to limit it, 1 runs single-threaded.
+cpu_workers = "auto" # Workerprocesses for the parallel stages ("Checking images" and "Preparing photo layers"). "auto" uses all CPU cores but one (minimum 1); set a number like 4 to limit it, 1 runs single-threaded.
 
 [metadata]
 read_embedded_xmp = true # Liest direkt in den Bilddateien eingebettete XMP-Metadaten aus.
 read_xmp_sidecars = true # Liest zugehörige XMP-Sidecar-Dateien (.jpg.xmp / .xmp) mit Priorität vor eingebettetem XMP.
+
+[timeline]
+# Horizontal timeline along the bottom edge, driven by the capture dates already resolved in "Checking images".
+# The axis spans whole calendar years from the oldest to the youngest photo, so empty years keep their full width.
+# Every length is in output pixels; 0 means "derive it from the video size", which is what makes the defaults fit any resolution.
+enabled = true # Draw the timeline band at the bottom edge of the video.
+background_color = "#101418" # HTML hex colour of the band background.
+background_opacity = 0.55 # Transparency of the band background (0.0 fully transparent, 1.0 opaque), so the photos stay visible underneath.
+axis_color = "#9AA3B2" # HTML hex colour of the time axis line and its tick marks.
+progress_color = "#3FC1FF" # HTML hex colour of the progress bar that fills the axis up to the current photo.
+marker_color = "#FFD166" # HTML hex colour of the playhead marker on the current position.
+label_color = "#F4F7FB" # HTML hex colour of the year/month labels.
+font_size_px = 0 # Label font size in output pixels; 0 derives it from the video height (about 2.2 % of it).
+height_px = 0 # Total band height in output pixels; 0 derives it from the font size and paddings.
+bottom_margin_px = 0 # Gap between the band and the bottom edge of the video.
+side_margin_px = 0 # Gap between the band and the left/right video edges; 0 derives it from the video size.
+inner_padding_px = 0 # Padding inside the band around the axis and the labels; 0 derives it from the font size.
+axis_thickness_px = 0 # Thickness of the time axis line in output pixels; 0 derives it from the font size.
+tick_length_px = 0 # Length of the tick marks in output pixels; 0 derives it from the font size.
+tick_mode = "auto" # Subdivision ticks between the labels: "auto" picks month or quarter ticks by the available space, "month" forces 12 per label interval, "quarter" forces 4, "none" disables them.
+show_marker = true # Highlight the current position with a playhead marker on the axis.
+marker_size_px = 0 # Radius of the marker dot in output pixels; 0 derives it from the font size.

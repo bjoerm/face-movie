@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from datetime import date
 from pathlib import Path
+from typing import List
 
 import cv2
 import numpy as np
@@ -16,6 +17,7 @@ from face_movie.generate_video.generate_video import (
     create_face_movie,
     sort_images_chronologically,
 )
+from face_movie.generate_video.layers import PhotoLayer, prepare_photo_layers
 from face_movie.pydantic_models.pydantic_models import FaceMovieConfig, FramingConfig, PathsConfig, PerformanceConfig, PersonConfig, QualityConfig
 from face_movie.read_images.read_images import read_images_from_folder
 
@@ -196,6 +198,68 @@ def test_rendered_video_uses_generated_file_name(tmp_path: Path, sample_landmark
     assert produced.is_file() and produced.stat().st_size > 0
 
 
+def test_timeline_band_is_rendered_into_the_video(tmp_path: Path, sample_landmark_detector: LandmarkDetector):
+    """With the timeline enabled the bottom band darkens the frame and the progress colour shows up."""
+    cfg = FaceMovieConfig(
+        paths=PathsConfig(input_dir=SAMPLE_IMAGES_DIR, output_dir=tmp_path, recursive=False),
+        person=PersonConfig(name="Jennifer Aniston"),
+    )
+    cfg.alignment.landmark_model_path = MODEL_PATH
+    cfg.video.width = 640
+    cfg.video.height = 360
+    cfg.video.transition = "none"
+    cfg.video.seconds_per_photo = 1.0
+    cfg.timeline.progress_color = "#ff00ff"
+
+    images_raw = read_images_from_folder(cfg.paths.input_dir, recursive=False, show_progress=False)
+    result = check_and_process_images(images_raw, cfg, landmark_detector=sample_landmark_detector, show_progress=False)
+    ordered = sort_images_chronologically(result.accepted)
+    assert len(ordered) >= 2
+
+    with_timeline = tmp_path / "with_timeline.mp4"
+    assert create_face_movie(ordered, cfg, output_path=with_timeline) == with_timeline
+
+    cfg.timeline.enabled = False
+    without_timeline = tmp_path / "without_timeline.mp4"
+    assert create_face_movie(ordered, cfg, output_path=without_timeline) == without_timeline
+
+    def read_frames(path: Path) -> list[np.ndarray]:
+        cap = cv2.VideoCapture(str(path))
+        try:
+            frames = []
+            while True:
+                ok, frame = cap.read()
+                if not ok:
+                    break
+                frames.append(frame)
+        finally:
+            cap.release()
+        return frames
+
+    on = read_frames(with_timeline)
+    off = read_frames(without_timeline)
+    assert len(on) == len(off) > 0
+
+    # Magenta is not part of the sample photos, so it can only come from the progress bar.
+    magenta = np.array([255, 0, 255], dtype=np.int16)
+    def count_magenta(frames: list[np.ndarray]) -> int:
+        total = 0
+        for frame in frames:
+            mask = np.all(np.abs(frame.astype(np.int16) - magenta) <= 40, axis=2)
+            total += int(mask.sum())
+        return total
+
+    assert count_magenta(on) > 0, "expected the progress bar in the timeline render"
+    assert count_magenta(off) == 0, "the progress colour must not appear when the timeline is off"
+
+    # The band changes the bottom edge of the frame and nothing else.
+    last_on = on[-1].astype(np.int16)
+    last_off = off[-1].astype(np.int16)
+    diff = np.abs(last_on - last_off)
+    assert diff[-60:, :, :].mean() > 5.0, "expected the band to change the bottom edge"
+    assert diff[:-60, :, :].max() <= 8, "the timeline must not alter the rest of the frame"
+
+
 def test_single_worker_creates_its_own_detector(tmp_path: Path, sample_landmark_detector: LandmarkDetector):
     """cpu_workers=1 must stay in-process and still build its own detector when none is injected."""
     images_raw = read_images_from_folder(SAMPLE_IMAGES_DIR, recursive=False, show_progress=False)
@@ -210,6 +274,52 @@ def test_single_worker_creates_its_own_detector(tmp_path: Path, sample_landmark_
     result = check_and_process_images(images_raw, cfg, show_progress=False)
     assert result.summary.accepted == 7
     assert result.summary.excluded_by_reason == {"person_not_found": 4}
+
+
+def test_parallel_layer_preparation_matches_serial(tmp_path: Path, sample_landmark_detector: LandmarkDetector):
+    """Worker processes must produce the same layers, masks, quads and canvases as the in-process path."""
+    images_raw = read_images_from_folder(SAMPLE_IMAGES_DIR, recursive=False, show_progress=False)
+    cfg = FaceMovieConfig(
+        paths=PathsConfig(input_dir=SAMPLE_IMAGES_DIR, output_dir=tmp_path, recursive=False),
+        person=PersonConfig(name="Jennifer Aniston"),
+        quality=QualityConfig(min_face_size_px=100, max_upscale_factor=3.0),
+        framing=FramingConfig(mode="preserve", background="blurred", stack_previous_photos=True, background_dim=0.75, photo_border_width=6),
+        performance=PerformanceConfig(cpu_workers=1),
+    )
+    cfg.alignment.landmark_model_path = MODEL_PATH
+
+    result = check_and_process_images(images_raw, cfg, landmark_detector=sample_landmark_detector, show_progress=False)
+    ordered = sort_images_chronologically(result.accepted)
+    assert len(ordered) >= 2
+
+    def prepare(cpu_workers: int) -> List[PhotoLayer]:
+        stage_cfg = cfg.model_copy(update={"performance": PerformanceConfig(cpu_workers=cpu_workers)})
+        return [
+            layer
+            for batch in prepare_photo_layers(ordered, stage_cfg, 640, 360, initial_canvas_for="all", show_progress=False)
+            for layer in batch
+        ]
+
+    serial = prepare(1)
+    parallel = prepare(3)
+
+    assert len(serial) == len(parallel) == len(ordered)
+    for a, b in zip(serial, parallel):
+        assert np.array_equal(a.layer, b.layer)
+        assert np.array_equal(a.mask, b.mask)
+        assert np.array_equal(a.quad, b.quad)
+        assert a.initial_canvas is not None and b.initial_canvas is not None
+        assert np.array_equal(a.initial_canvas, b.initial_canvas)
+
+    debug_dir = tmp_path / "layer_debug"
+    debug_dir.mkdir()
+    prepared = [
+        layer
+        for batch in prepare_photo_layers(ordered, cfg, 640, 360, debug_dir=debug_dir, initial_canvas_for="none", show_progress=False)
+        for layer in batch
+    ]
+    assert len(prepared) == len(ordered)
+    assert sorted(p.name for p in debug_dir.glob("*.png")) == sorted(f"{i:04d}_{img.path.stem}_debug.png" for i, img in enumerate(ordered))
 
 
 def test_parallel_checking_matches_serial(tmp_path: Path, sample_landmark_detector: LandmarkDetector):
