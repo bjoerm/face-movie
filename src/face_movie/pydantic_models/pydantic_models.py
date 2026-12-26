@@ -185,12 +185,16 @@ class TimelineConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     enabled: bool = Field(default=True, description="Draw the timeline band at the bottom edge of the video.")
-    background_color: str = Field(default="#101418", description="HTML hex colour of the band background.")
-    background_opacity: float = Field(default=0.55, ge=0.0, le=1.0, description="Transparency of the band background (0.0 fully transparent, 1.0 opaque).")
-    axis_color: str = Field(default="#9AA3B2", description="HTML hex colour of the time axis line and its ticks.")
-    progress_color: str = Field(default="#3FC1FF", description="HTML hex colour of the progress bar filling the axis up to the current photo.")
-    marker_color: str = Field(default="#FFD166", description="HTML hex colour of the marker highlighting the current position.")
-    label_color: str = Field(default="#F4F7FB", description="HTML hex colour of the year/month labels.")
+    style: Literal["minimal", "minimal_ticks"] = Field(
+        default="minimal",
+        description="Visual style: 'minimal' draws a clean timeline with no ticks; 'minimal_ticks' adds subtle photo-density tick marks along the track.",
+    )
+    background_color: str = Field(default="#4b5563", description="HTML hex colour of the frosted translucent grey background rectangle.")
+    background_opacity: float = Field(default=0.42, ge=0.0, le=1.0, description="Tint opacity of the frosted grey background rectangle (0.0 pure blur, 1.0 opaque).")
+    axis_color: str = Field(default="#f1f5f9", description="HTML hex colour of the translucent time axis track.")
+    progress_color: str = Field(default="#ffffff", description="HTML hex colour of the progress bar filling the axis up to the current photo.")
+    marker_color: str = Field(default="#ffffff", description="HTML hex colour of the marker highlighting the current position.")
+    label_color: str = Field(default="#f8fafc", description="HTML hex colour of the year/month labels.")
     font_size_px: int = Field(default=0, ge=0, description="Label font size in output pixels (0 derives it from the video height).")
     height_px: int = Field(default=0, ge=0, description="Total height of the timeline band in output pixels (0 derives it from the font size).")
     bottom_margin_px: int = Field(default=0, ge=0, description="Gap between the band and the bottom edge of the video.")
