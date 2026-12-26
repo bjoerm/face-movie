@@ -5,6 +5,7 @@ from __future__ import annotations
 from datetime import datetime
 from pathlib import Path
 
+import cv2
 import numpy as np
 import pytest
 
@@ -13,11 +14,14 @@ from pydantic import ValidationError
 from face_movie.check_images.check_images import check_and_process_images, evaluate_visibility, resolve_cpu_workers
 from face_movie.check_images.landmarks import FaceLandmarksResult
 from face_movie.generate_video.framing import (
+    _dim_lut,
+    _fill_quad,
     build_reference_landmarks,
     estimate_similarity_transform,
     build_initial_canvas,
     expanded_photo_quad,
     render_aligned_frame,
+    render_frame_from_layer,
     render_photo_layer,
     render_stacked_frame,
 )
@@ -128,6 +132,64 @@ def test_photo_border_stacks_on_canvas():
 
     # The border is stored at full brightness, so it stays visible (dimmed) under a later photo.
     assert canvas[500, 1252, 0] == 255
+
+
+def _naive_composite(layer_rgb: np.ndarray, layer_mask: np.ndarray, base_rgb: np.ndarray) -> np.ndarray:
+    """The straightforward float32 blend the fast composite must reproduce exactly."""
+    alpha = (layer_mask.astype(np.float32) / 255.0)[..., None]
+    composited = layer_rgb.astype(np.float32) * alpha + base_rgb.astype(np.float32) * (1.0 - alpha)
+    return np.clip(composited, 0, 255).astype(np.uint8)
+
+
+def test_fast_composite_matches_naive_blend():
+    """The LUT/bbox composite must be pixel-identical to the naive float blend, including the anti-aliased edge."""
+    rng = np.random.default_rng(7)
+    img = rng.integers(0, 256, size=(900, 600, 3), dtype=np.uint8)
+
+    # A rolled face makes the warped quad non-axis-aligned, which is what produces the 0 < mask < 255 band.
+    angle = np.deg2rad(12.0)
+    cos_a, sin_a = float(np.cos(angle)), float(np.sin(angle))
+    landmarks = {
+        key: (300.0 + cos_a * (x - 300.0) - sin_a * (y - 300.0), 300.0 + sin_a * (x - 300.0) + cos_a * (y - 300.0))
+        for key, (x, y) in _landmarks_at(300.0, 300.0, eye_distance=260.0).items()
+    }
+    matrix, layer, mask = render_photo_layer(img, landmarks, 640, 480, mode="preserve", face_margin=0.1)
+    quad = expanded_photo_quad(matrix, 900, 600, 6)
+
+    # The test is only meaningful if the mask really carries a 0 < mask < 255 boundary band.
+    assert ((mask > 0) & (mask < 255)).sum() > 0
+
+    canvas = rng.integers(0, 256, size=(480, 640, 3), dtype=np.uint8)
+    canvas_untouched = canvas.copy()
+
+    for border_width in (0, 6):
+        for dim in (0.0, 0.33, 0.75, 1.0):
+            frame, updated = render_stacked_frame(canvas, layer, mask, quad, border_width=border_width, background_dim=dim)
+
+            dimmed = np.clip(canvas.astype(np.float32) * dim, 0, 255).astype(np.uint8)
+            stored = canvas.copy()
+            if border_width > 0:
+                _fill_quad(dimmed, quad, (255, 255, 255))
+                _fill_quad(stored, quad, (255, 255, 255))
+
+            assert np.array_equal(frame, _naive_composite(layer, mask, dimmed))
+            assert np.array_equal(updated, _naive_composite(layer, mask, stored))
+
+    base = rng.integers(0, 256, size=(480, 640, 3), dtype=np.uint8)
+    untouched = base.copy()
+    naive_base = base.copy()
+    _fill_quad(naive_base, quad, (255, 255, 255))
+    assert np.array_equal(render_frame_from_layer(base, layer, mask, quad, 6), _naive_composite(layer, mask, naive_base))
+    assert np.array_equal(base, untouched)  # the base canvas must not be modified in place
+    assert np.array_equal(canvas, canvas_untouched)
+
+
+def test_dim_lut_matches_float_dimming():
+    """A 256-entry LUT must truncate exactly like the float multiply it replaces."""
+    rng = np.random.default_rng(11)
+    values = rng.integers(0, 256, size=(1, 256, 3), dtype=np.uint8)
+    for dim in (0.0, 0.33, 0.5, 0.75, 0.9, 1.0):
+        assert np.array_equal(cv2.LUT(values, _dim_lut(dim)), np.clip(values.astype(np.float32) * dim, 0, 255).astype(np.uint8))
 
 
 def test_framing_config_border_and_dim_bounds():

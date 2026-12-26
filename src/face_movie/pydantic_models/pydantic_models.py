@@ -85,6 +85,10 @@ class VideoConfig(BaseModel):
     transition_seconds: float = Field(default=0.3, ge=0.0, description="Crossfade duration between consecutive photos.")
     format: Literal["mp4"] = Field(default="mp4", description="Output container format.")
     codec: str = Field(default="libx264", description="FFmpeg video codec.")
+    encode_preset: Literal["ultrafast", "superfast", "veryfast", "faster", "fast", "medium", "slow", "slower", "veryslow"] = Field(
+        default="medium",
+        description="libx264 speed preset. Faster presets encode quicker at the cost of a larger file; 'medium' is the libx264 default.",
+    )
 
 
 class FramingConfig(BaseModel):
@@ -140,14 +144,14 @@ class QualityConfig(BaseModel):
 
 
 class PerformanceConfig(BaseModel):
-    """CPU parallelization settings for the image checking stage."""
+    """CPU parallelization settings for the parallel stages (image checking and photo layer preparation)."""
 
     model_config = ConfigDict(extra="forbid")
 
     cpu_workers: int | None = Field(
         default=None,
         ge=1,
-        description="Worker processes for 'Checking images'. None/'auto' means all CPU cores but one (minimum 1); 1 runs single-threaded.",
+        description="Worker processes for the parallel stages ('Checking images' and 'Preparing photo layers'). None/'auto' means all CPU cores but one (minimum 1); 1 runs single-threaded.",
     )
 
     @field_validator("cpu_workers", mode="before")
@@ -171,6 +175,47 @@ class MetadataConfig(BaseModel):
     report_path: Path = Field(default=Path("./output/report.json"), description="Path for the JSON processing report.")
 
 
+class TimelineConfig(BaseModel):
+    """Timeline band drawn along the bottom edge of the video.
+
+    Every length is given in output pixels; a value of 0 means "derive it from the video size",
+    which is what makes the default look right across resolutions and aspect ratios.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    enabled: bool = Field(default=True, description="Draw the timeline band at the bottom edge of the video.")
+    background_color: str = Field(default="#101418", description="HTML hex colour of the band background.")
+    background_opacity: float = Field(default=0.55, ge=0.0, le=1.0, description="Transparency of the band background (0.0 fully transparent, 1.0 opaque).")
+    axis_color: str = Field(default="#9AA3B2", description="HTML hex colour of the time axis line and its ticks.")
+    progress_color: str = Field(default="#3FC1FF", description="HTML hex colour of the progress bar filling the axis up to the current photo.")
+    marker_color: str = Field(default="#FFD166", description="HTML hex colour of the marker highlighting the current position.")
+    label_color: str = Field(default="#F4F7FB", description="HTML hex colour of the year/month labels.")
+    font_size_px: int = Field(default=0, ge=0, description="Label font size in output pixels (0 derives it from the video height).")
+    height_px: int = Field(default=0, ge=0, description="Total height of the timeline band in output pixels (0 derives it from the font size).")
+    bottom_margin_px: int = Field(default=0, ge=0, description="Gap between the band and the bottom edge of the video.")
+    side_margin_px: int = Field(default=0, ge=0, description="Gap between the band and the left/right video edges (0 derives it from the video size).")
+    inner_padding_px: int = Field(default=0, ge=0, description="Padding inside the band around axis and labels (0 derives it from the font size).")
+    axis_thickness_px: int = Field(default=0, ge=0, description="Thickness of the time axis line in output pixels (0 derives it from the font size).")
+    tick_length_px: int = Field(default=0, ge=0, description="Length of the tick marks in output pixels (0 derives it from the font size).")
+    tick_mode: Literal["auto", "none", "quarter", "month"] = Field(
+        default="auto",
+        description="Subdivision ticks between the labels: 'auto' picks month or quarter ticks by the available space, 'month' forces 12 per label interval, 'quarter' forces 4, 'none' disables them.",
+    )
+    show_marker: bool = Field(default=True, description="Highlight the current position with a playhead marker on the axis.")
+    marker_size_px: int = Field(default=0, ge=0, description="Radius of the marker dot in output pixels (0 derives it from the font size).")
+
+    @field_validator("background_color", "axis_color", "progress_color", "marker_color", "label_color")
+    @classmethod
+    def validate_hex_color(cls, v: str) -> str:
+        body = v.strip().lstrip("#")
+        if len(body) == 3:
+            body = "".join(ch * 2 for ch in body)
+        if len(body) != 6 or any(ch not in "0123456789abcdef" for ch in body.lower()):
+            raise ValueError(f"'{v}' is not an HTML hex colour; use a form like '#101418'.")
+        return f"#{body.lower()}"
+
+
 class FaceMovieConfig(BaseModel):
     """Root TOML configuration model."""
 
@@ -184,6 +229,7 @@ class FaceMovieConfig(BaseModel):
     quality: QualityConfig = Field(default_factory=QualityConfig)
     performance: PerformanceConfig = Field(default_factory=PerformanceConfig)
     metadata: MetadataConfig = Field(default_factory=MetadataConfig)
+    timeline: TimelineConfig = Field(default_factory=TimelineConfig)
 
 
 class FaceRegion(BaseModel):
