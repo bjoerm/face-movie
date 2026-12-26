@@ -88,14 +88,14 @@ def test_labels_never_overlap_or_get_clipped_on_a_narrow_frame():
 def test_tick_mode_and_marker_toggles_change_the_static_layer():
     dates = [datetime(2005, 3, 1), datetime(2015, 12, 30)]
 
-    auto = TimelineOverlay(TimelineConfig(), 1280, 720, dates)
-    assert auto.tick_subdivisions in (4, 12)
+    minimal = TimelineOverlay(TimelineConfig(style="minimal"), 1280, 720, dates)
+    assert minimal.tick_subdivisions == 0
+    assert minimal.photo_tick_count == 0
 
-    off = TimelineOverlay(TimelineConfig(tick_mode="none", show_marker=False), 1280, 720, dates)
-    assert off.tick_subdivisions == 0
-
-    forced = TimelineOverlay(TimelineConfig(tick_mode="month"), 1280, 720, dates)
-    assert forced.tick_subdivisions == 12
+    with_ticks = TimelineOverlay(TimelineConfig(style="minimal_ticks", show_marker=False), 1280, 720, dates)
+    assert with_ticks.tick_subdivisions == 0
+    assert with_ticks.photo_tick_count == len(dates)
+    assert not np.array_equal(minimal.static_alpha, with_ticks.static_alpha)
 
 
 def test_apply_paints_progress_and_marker_without_touching_the_rest_of_the_frame():
@@ -108,8 +108,8 @@ def test_apply_paints_progress_and_marker_without_touching_the_rest_of_the_frame
     assert np.array_equal(frame[: overlay.band_y0], snapshot[: overlay.band_y0])
 
     # Frames in this pipeline are RGB, so the configured colour appears in RGB order.
-    progress_rgb = tuple(int(round(c)) for c in hex_to_rgb("#3fc1ff"))
-    marker_rgb = tuple(int(round(c)) for c in hex_to_rgb("#ffd166"))
+    progress_rgb = tuple(int(round(c)) for c in hex_to_rgb("#ffffff"))
+    marker_rgb = tuple(int(round(c)) for c in hex_to_rgb("#ffffff"))
     band = frame[overlay.band_y0: overlay.band_y0 + overlay.band_h, overlay.band_x0: overlay.band_x0 + overlay.band_w]
     assert np.any(np.all(band == np.array(progress_rgb), axis=2)), "expected the progress bar"
     assert np.any(np.all(band == np.array(marker_rgb), axis=2)), "expected the marker"
@@ -129,6 +129,38 @@ def test_apply_does_not_corrupt_a_shared_frame_array():
 
     outside = np.concatenate([frame[: overlay.band_y0], frame[overlay.band_y0 + overlay.band_h:]])
     assert np.all(outside == 200)
+
+
+def test_style_switch_adds_photo_density_ticks_only_in_minimal_ticks_mode():
+    dates = [datetime(2005, 3, 14), datetime(2008, 7, 1), datetime(2012, 11, 20), datetime(2015, 12, 31)]
+
+    minimal = TimelineOverlay(TimelineConfig(style="minimal"), 1280, 720, dates)
+    with_ticks = TimelineOverlay(TimelineConfig(style="minimal_ticks"), 1280, 720, dates)
+
+    assert minimal.photo_tick_count == 0
+    assert with_ticks.photo_tick_count == len(dates)
+    assert not np.array_equal(minimal.static_alpha, with_ticks.static_alpha)
+
+
+def test_first_and_last_photo_years_are_always_labeled():
+    overlay = TimelineOverlay(TimelineConfig(style="minimal"), 1280, 720, [datetime(1981, 4, 12), datetime(2026, 9, 3)])
+    texts = [text for _, text in overlay.labels]
+
+    assert texts[0] == "1981"
+    assert texts[-1] == "2026"
+
+
+def test_translucent_backdrop_rectangle_covers_band():
+    overlay = TimelineOverlay(TimelineConfig(style="minimal"), 1280, 720, [datetime(2005, 3, 14), datetime(2015, 12, 31)])
+
+    # Top and bottom center rows share the translucent light-grey backdrop opacity.
+    assert overlay.static_alpha[0, overlay.band_w // 2] == pytest.approx(overlay.config.background_opacity, abs=1e-3)
+    assert overlay.static_alpha[-1, overlay.band_w // 2] == pytest.approx(overlay.config.background_opacity, abs=1e-3)
+
+
+def test_timeline_config_rejects_invalid_style():
+    with pytest.raises(ValueError):
+        TimelineConfig(style="retro")  # type: ignore[arg-type]
 
 
 def test_timeline_config_rejects_invalid_hex_colors():

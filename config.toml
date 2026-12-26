@@ -61,13 +61,14 @@ read_xmp_sidecars = true # Liest zugehörige XMP-Sidecar-Dateien (.jpg.xmp / .xm
 # The axis spans whole calendar years from the oldest to the youngest photo, so empty years keep their full width.
 # Every length is in output pixels; 0 means "derive it from the video size", which is what makes the defaults fit any resolution.
 enabled = true # Draw the timeline band at the bottom edge of the video.
-background_color = "#101418" # HTML hex colour of the band background.
-background_opacity = 0.55 # Transparency of the band background (0.0 fully transparent, 1.0 opaque), so the photos stay visible underneath.
-axis_color = "#9AA3B2" # HTML hex colour of the time axis line and its tick marks.
-progress_color = "#3FC1FF" # HTML hex colour of the progress bar that fills the axis up to the current photo.
-marker_color = "#FFD166" # HTML hex colour of the playhead marker on the current position.
-label_color = "#F4F7FB" # HTML hex colour of the year/month labels.
-font_size_px = 0 # Label font size in output pixels; 0 derives it from the video height (about 2.2 % of it).
+style = "minimal" # Visual style: "minimal" (clean, no ticks) or "minimal_ticks" (adds subtle photo-density tick marks along the track).
+background_color = "#4b5563" # HTML hex colour of the frosted translucent grey background rectangle.
+background_opacity = 0.42 # Tint opacity of the frosted grey background rectangle (0.0 pure blur, 1.0 opaque).
+axis_color = "#f1f5f9" # HTML hex colour of the translucent time axis track.
+progress_color = "#ffffff" # HTML hex colour of the progress bar that fills the axis up to the current photo.
+marker_color = "#ffffff" # HTML hex colour of the playhead marker on the current position.
+label_color = "#f8fafc" # HTML hex colour of the year/month labels.
+font_size_px = 0 # Label font size in output pixels; 0 derives it from the video height (about 2.8 % of it).
 height_px = 0 # Total band height in output pixels; 0 derives it from the font size and paddings.
 bottom_margin_px = 0 # Gap between the band and the bottom edge of the video.
 side_margin_px = 0 # Gap between the band and the left/right video edges; 0 derives it from the video size.
