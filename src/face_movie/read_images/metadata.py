@@ -29,7 +29,6 @@ MWG_NS = XMP_NS["mwg-rs"]
 STAREA_NS = XMP_NS["stArea"]
 STDIM_NS = XMP_NS["stDim"]
 MPREG_NS = XMP_NS["MPReg"]
-RDF_NS = XMP_NS["rdf"]
 
 
 @dataclass(frozen=True)

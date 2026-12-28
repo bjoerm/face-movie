@@ -26,7 +26,7 @@ uv run face-movie --dry-run   # Inspect metadata, regions, and QA without render
 uv run face-movie             # Render the MP4 into output/ and write output/report.json
 ```
 
-Individual options can be overridden via CLI flags (e.g., `uv run face-movie --person "Max Mustermann" --mode face_crop`).
+Individual options can be overridden via CLI flags (e.g., `uv run face-movie --person "Jennifer Aniston" --mode face_crop`).
 
 ## Configuration & Prerequisites
 

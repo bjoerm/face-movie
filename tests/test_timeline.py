@@ -85,15 +85,13 @@ def test_labels_never_overlap_or_get_clipped_on_a_narrow_frame():
             assert x >= prev_x + prev_width, f"'{prev_text}' and '{text}' overlap"
 
 
-def test_tick_mode_and_marker_toggles_change_the_static_layer():
+def test_style_and_marker_toggles_change_the_static_layer():
     dates = [datetime(2005, 3, 1), datetime(2015, 12, 30)]
 
     minimal = TimelineOverlay(TimelineConfig(style="minimal"), 1280, 720, dates)
-    assert minimal.tick_subdivisions == 0
     assert minimal.photo_tick_count == 0
 
     with_ticks = TimelineOverlay(TimelineConfig(style="minimal_ticks", show_marker=False), 1280, 720, dates)
-    assert with_ticks.tick_subdivisions == 0
     assert with_ticks.photo_tick_count == len(dates)
     assert not np.array_equal(minimal.static_alpha, with_ticks.static_alpha)
 

@@ -41,15 +41,15 @@ def test_preserve_vs_face_crop_and_blurred_background():
         "mouth_center": (300.0, 435.0),
     }
 
-    frame_preserve = render_aligned_frame(img, landmarks, 1920, 1080, mode="preserve", background="blurred", face_margin=0.25)
+    frame_preserve = render_aligned_frame(img, landmarks, 1920, 1080, mode="preserve", background="blurred", focus_on_face=0.75)
     assert frame_preserve.shape == (1080, 1920, 3)
     # Left/right edges should be filled with blurred blue background, not black
     assert frame_preserve[:, 50].mean() > 50
 
-    frame_black = render_aligned_frame(img, landmarks, 1920, 1080, mode="preserve", background="black", face_margin=0.25)
+    frame_black = render_aligned_frame(img, landmarks, 1920, 1080, mode="preserve", background="black", focus_on_face=0.75)
     assert frame_black[:, 10].sum() == 0
 
-    frame_crop = render_aligned_frame(img, landmarks, 1920, 1080, mode="face_crop", background="blurred", face_margin=0.25)
+    frame_crop = render_aligned_frame(img, landmarks, 1920, 1080, mode="face_crop", background="blurred", focus_on_face=0.75)
     assert frame_crop.shape == (1080, 1920, 3)
 
 
@@ -69,8 +69,8 @@ def test_stacked_background_keeps_previous_photo():
     img_a = np.full((900, 600, 3), (200, 30, 30), dtype=np.uint8)
     img_b = np.full((900, 600, 3), (30, 30, 200), dtype=np.uint8)
 
-    matrix_a, layer_a, mask_a = render_photo_layer(img_a, _landmarks_at(120.0, 300.0), 1920, 1080, mode="preserve", face_margin=0.25)
-    _, layer_b, mask_b = render_photo_layer(img_b, _landmarks_at(480.0, 300.0), 1920, 1080, mode="preserve", face_margin=0.25)
+    matrix_a, layer_a, mask_a = render_photo_layer(img_a, _landmarks_at(120.0, 300.0), 1920, 1080, mode="preserve", focus_on_face=0.75)
+    _, layer_b, mask_b = render_photo_layer(img_b, _landmarks_at(480.0, 300.0), 1920, 1080, mode="preserve", focus_on_face=0.75)
 
     canvas = build_initial_canvas(img_a, 1920, 1080, "black")
     quad_a = expanded_photo_quad(matrix_a, 900, 600, 10)
@@ -95,9 +95,9 @@ def test_background_dim_does_not_compound():
     img_b = np.full((900, 600, 3), (30, 200, 30), dtype=np.uint8)
     img_c = np.full((900, 600, 3), (30, 30, 200), dtype=np.uint8)
 
-    matrix_a, layer_a, mask_a = render_photo_layer(img_a, _landmarks_at(120.0, 300.0), 1920, 1080, mode="preserve", face_margin=0.25)
-    _, layer_b, mask_b = render_photo_layer(img_b, _landmarks_at(480.0, 300.0), 1920, 1080, mode="preserve", face_margin=0.25)
-    _, layer_c, mask_c = render_photo_layer(img_c, _landmarks_at(300.0, 300.0), 1920, 1080, mode="preserve", face_margin=0.25)
+    matrix_a, layer_a, mask_a = render_photo_layer(img_a, _landmarks_at(120.0, 300.0), 1920, 1080, mode="preserve", focus_on_face=0.75)
+    _, layer_b, mask_b = render_photo_layer(img_b, _landmarks_at(480.0, 300.0), 1920, 1080, mode="preserve", focus_on_face=0.75)
+    _, layer_c, mask_c = render_photo_layer(img_c, _landmarks_at(300.0, 300.0), 1920, 1080, mode="preserve", focus_on_face=0.75)
 
     x, y = 1334, 532  # covered by A only
 
@@ -113,18 +113,18 @@ def test_photo_border_drawn_outside_photo():
     img = np.full((900, 600, 3), (200, 30, 30), dtype=np.uint8)
     landmarks = _landmarks_at(300.0, 300.0)
 
-    frame = render_aligned_frame(img, landmarks, 1920, 1080, mode="preserve", background="black", face_margin=0.25, border_width=10)
+    frame = render_aligned_frame(img, landmarks, 1920, 1080, mode="preserve", background="black", focus_on_face=0.75, border_width=10)
     # Just outside the warped photo edge -> white frame; just inside -> photo colour.
     assert tuple(int(v) for v in frame[500, 1252]) == (255, 255, 255)
     assert tuple(int(v) for v in frame[500, 1240]) == (200, 30, 30)
 
-    frame_no_border = render_aligned_frame(img, landmarks, 1920, 1080, mode="preserve", background="black", face_margin=0.25, border_width=0)
+    frame_no_border = render_aligned_frame(img, landmarks, 1920, 1080, mode="preserve", background="black", focus_on_face=0.75, border_width=0)
     assert frame_no_border[500, 1252].sum() == 0
 
 
 def test_photo_border_stacks_on_canvas():
     img = np.full((900, 600, 3), (200, 30, 30), dtype=np.uint8)
-    matrix, layer, mask = render_photo_layer(img, _landmarks_at(300.0, 300.0), 1920, 1080, mode="preserve", face_margin=0.25)
+    matrix, layer, mask = render_photo_layer(img, _landmarks_at(300.0, 300.0), 1920, 1080, mode="preserve", focus_on_face=0.75)
     quad = expanded_photo_quad(matrix, 900, 600, 10)
 
     canvas = build_initial_canvas(img, 1920, 1080, "black")
@@ -153,7 +153,7 @@ def test_fast_composite_matches_naive_blend():
         key: (300.0 + cos_a * (x - 300.0) - sin_a * (y - 300.0), 300.0 + sin_a * (x - 300.0) + cos_a * (y - 300.0))
         for key, (x, y) in _landmarks_at(300.0, 300.0, eye_distance=260.0).items()
     }
-    matrix, layer, mask = render_photo_layer(img, landmarks, 640, 480, mode="preserve", face_margin=0.1)
+    matrix, layer, mask = render_photo_layer(img, landmarks, 640, 480, mode="preserve", focus_on_face=0.9)
     quad = expanded_photo_quad(matrix, 900, 600, 6)
 
     # The test is only meaningful if the mask really carries a 0 < mask < 255 boundary band.
@@ -205,7 +205,7 @@ def test_framing_config_border_and_dim_bounds():
 
 
 def test_similarity_transform_aligns_eyes_consistently():
-    ref = build_reference_landmarks(1920, 1080, mode="preserve", face_margin=0.25)
+    ref = build_reference_landmarks(1920, 1080, mode="preserve", focus_on_face=0.75)
     # Tilted and shifted face
     src_landmarks = {
         "left_eye": (310.0, 220.0),
@@ -213,7 +213,7 @@ def test_similarity_transform_aligns_eyes_consistently():
         "nose_tip": (348.0, 288.0),
         "mouth_center": (338.0, 340.0),
     }
-    M = estimate_similarity_transform(src_landmarks, 1920, 1080, mode="preserve", face_margin=0.25)
+    M = estimate_similarity_transform(src_landmarks, 1920, 1080, mode="preserve", focus_on_face=0.75)
 
     for key in ("left_eye", "right_eye"):
         px, py = src_landmarks[key]
@@ -371,7 +371,7 @@ def test_skip_similar_images_within_24h(tmp_path: Path):
     assert len(res_off.accepted) == 4
 
 
-def test_max_images_per_same_quarter_equal_and_random(tmp_path: Path):
+def test_max_images_per_same_quarter_random_sampling(tmp_path: Path):
     from face_movie.check_images.check_images import apply_quarter_limit
 
     def _make_refined(name: str, dt: datetime) -> ImageRefined:
@@ -397,33 +397,32 @@ def test_max_images_per_same_quarter_equal_and_random(tmp_path: Path):
     all_imgs = imgs_2021 + [img_2022]
 
     # Each quarter is capped on its own: a sparse quarter keeps everything it has.
-    kept_eq, ex_eq = apply_quarter_limit(all_imgs, limit=3, rule="equal")
-    assert len([x for x in kept_eq if x.path.name.startswith("q1_")]) == 1
-    assert len([x for x in kept_eq if x.path.name.startswith("q3_")]) == 3
-    assert len([x for x in kept_eq if x.path.name.startswith("q4_")]) == 3
-    assert any(x.path.name == "2022_0.jpg" for x in kept_eq)
-    assert len(kept_eq) == 8
-    assert len(ex_eq) == 4
-    assert all(e.reason_code == "max_images_per_same_quarter_reached" for e in ex_eq)
-    assert all(e.details["quarter_total"] == 5 for e in ex_eq)
+    kept_3, ex_3 = apply_quarter_limit(all_imgs, limit=3)
+    assert len([x for x in kept_3 if x.path.name.startswith("q1_")]) == 1
+    assert len([x for x in kept_3 if x.path.name.startswith("q3_")]) == 3
+    assert len([x for x in kept_3 if x.path.name.startswith("q4_")]) == 3
+    assert any(x.path.name == "2022_0.jpg" for x in kept_3)
+    assert len(kept_3) == 8
+    assert len(ex_3) == 4
+    assert all(e.reason_code == "max_images_per_same_quarter_reached" for e in ex_3)
+    assert all(e.details["quarter_total"] == 5 for e in ex_3)
 
-    kept_rnd, ex_rnd = apply_quarter_limit(all_imgs, limit=2, rule="random")
-    assert len([x for x in kept_rnd if x.path.name.startswith("q1_")]) == 1
-    assert len([x for x in kept_rnd if x.path.name.startswith("q3_")]) == 2
-    assert len([x for x in kept_rnd if x.path.name.startswith("q4_")]) == 2
-    assert len(ex_rnd) == 6
-    assert all(e.reason_code == "max_images_per_same_quarter_reached" for e in ex_rnd)
+    kept_2, ex_2 = apply_quarter_limit(all_imgs, limit=2)
+    assert len([x for x in kept_2 if x.path.name.startswith("q1_")]) == 1
+    assert len([x for x in kept_2 if x.path.name.startswith("q3_")]) == 2
+    assert len([x for x in kept_2 if x.path.name.startswith("q4_")]) == 2
+    assert len(ex_2) == 6
+    assert all(e.reason_code == "max_images_per_same_quarter_reached" for e in ex_2)
 
 
 def test_max_images_per_same_quarter_none_in_toml(tmp_path: Path):
     toml_file = tmp_path / "cfg.toml"
     toml_file.write_text(
-        '[person]\nname = "Test"\n[quality]\nmax_images_per_same_quarter = "none"\nmax_images_per_same_quarter_rule = "random"\n',
+        '[person]\nname = "Test"\n[quality]\nmax_images_per_same_quarter = "none"\n',
         encoding="utf-8",
     )
     cfg = load_config(toml_file)
     assert cfg.quality.max_images_per_same_quarter is None
-    assert cfg.quality.max_images_per_same_quarter_rule == "random"
 
 
 def test_corrupted_image_handled(tmp_path: Path):

@@ -13,7 +13,7 @@ from concurrent.futures.process import BrokenProcessPool
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import Any, List, Literal
+from typing import Any, List
 
 import cv2
 import numpy as np
@@ -506,7 +506,7 @@ def check_and_process_images(
     target_eye_px = compute_reference_eye_distance(
         config.video.height,
         config.framing.mode,
-        config.alignment.face_margin,
+        config.alignment.focus_on_face,
     )
 
     workers = resolve_cpu_workers(config)
@@ -619,7 +619,6 @@ def check_and_process_images(
         accepted, quarter_excluded = apply_quarter_limit(
             accepted,
             limit=config.quality.max_images_per_same_quarter,
-            rule=config.quality.max_images_per_same_quarter_rule,
         )
         excluded.extend(quarter_excluded)
 
@@ -657,12 +656,10 @@ def check_and_process_images(
 def apply_quarter_limit(
     accepted: List[ImageRefined],
     limit: int,
-    rule: Literal["equal", "random"] = "equal",
 ) -> tuple[List[ImageRefined], List[ExcludedImage]]:
     """
     Limit the number of accepted images per capture quarter (calendar quarter of the year).
-    - 'equal': keeps evenly spaced photos across the quarter, chronologically.
-    - 'random': samples up to 'limit' photos randomly from that quarter.
+    Samples up to 'limit' photos randomly from each quarter that exceeds the limit.
     """
     by_quarter: dict[tuple[int, int], List[ImageRefined]] = defaultdict(list)
     no_date: List[ImageRefined] = []
@@ -682,19 +679,8 @@ def apply_quarter_limit(
             kept.extend(quarter_imgs)
             continue
 
-        if rule == "random":
-            selected_set = set(random.sample(range(len(quarter_imgs)), limit))
-            selected_imgs = [img for idx, img in enumerate(quarter_imgs) if idx in selected_set]
-        else:
-            sorted_quarter = sorted(quarter_imgs, key=lambda i: (i.creation_date, str(i.path).lower()))
-            if limit >= len(sorted_quarter):
-                selected_imgs = sorted_quarter
-            else:
-                # Pick evenly spaced indices across the quarter
-                indices = [int(round(i)) for i in np.linspace(0, len(sorted_quarter) - 1, limit)]
-                selected_imgs = [sorted_quarter[i] for i in indices]
-
-        selected_paths = {img.path for img in selected_imgs}
+        selected_set = set(random.sample(range(len(quarter_imgs)), limit))
+        selected_paths = {img.path for idx, img in enumerate(quarter_imgs) if idx in selected_set}
         for img in quarter_imgs:
             if img.path in selected_paths:
                 kept.append(img)
@@ -703,8 +689,8 @@ def apply_quarter_limit(
                     ExcludedImage(
                         path=img.path,
                         reason_code="max_images_per_same_quarter_reached",
-                        reason_message=f"Quarter Q{quarter} of {year} exceeded max_images_per_same_quarter={limit} (rule={rule}).",
-                        details={"year": year, "quarter": quarter, "limit": limit, "rule": rule, "quarter_total": len(quarter_imgs)},
+                        reason_message=f"Quarter Q{quarter} of {year} exceeded max_images_per_same_quarter={limit}.",
+                        details={"year": year, "quarter": quarter, "limit": limit, "quarter_total": len(quarter_imgs)},
                     )
                 )
 

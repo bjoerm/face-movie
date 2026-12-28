@@ -108,7 +108,12 @@ class AlignmentConfig(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    face_margin: float = Field(default=0.25, ge=0.0, le=1.0, description="Margin around the face region/landmarks.")
+    focus_on_face: float = Field(
+        default=0.75,
+        ge=0.0,
+        le=1.0,
+        description="Controls how tightly the video zooms in on the face (0.0 shows more of the photo, 1.0 zooms closest to the face).",
+    )
     save_aligned_images: bool = Field(default=False, description="Save aligned intermediate frames to disk.")
     save_debug_images: bool = Field(default=False, description="Save region/landmark debug visualizations.")
     aligned_images_dir: Path = Field(default=Path("./output/aligned"), description="Directory for aligned/debug images.")
@@ -131,7 +136,6 @@ class QualityConfig(BaseModel):
     similarity_threshold: float = Field(default=0.95, ge=0.0, le=1.0, description="Minimum normalized 32x32 grayscale correlation to treat two images within 24h as duplicates.")
     pick_high_rated_images: bool = Field(default=True, description="Prefer digiKam star ratings 4/5 when sampling the photos to check in 'digikam_db' mode; the rest of the quota is filled with random unrated/low-rated photos.")
     max_images_per_same_quarter: int | None = Field(default=100, ge=1, description="Maximum number of accepted images per capture quarter (calendar quarter of the year), or None for unlimited. In 'digikam_db' mode this also limits how many photos per quarter are read and checked at all.")
-    max_images_per_same_quarter_rule: Literal["equal", "random"] = Field(default="equal", description="Selection strategy when a quarter exceeds max_images_per_same_quarter: 'equal' picks evenly spaced photos over the quarter, 'random' samples randomly.")
 
     @field_validator("max_images_per_same_quarter", mode="before")
     @classmethod
@@ -202,10 +206,6 @@ class TimelineConfig(BaseModel):
     inner_padding_px: int = Field(default=0, ge=0, description="Padding inside the band around axis and labels (0 derives it from the font size).")
     axis_thickness_px: int = Field(default=0, ge=0, description="Thickness of the time axis line in output pixels (0 derives it from the font size).")
     tick_length_px: int = Field(default=0, ge=0, description="Length of the tick marks in output pixels (0 derives it from the font size).")
-    tick_mode: Literal["auto", "none", "quarter", "month"] = Field(
-        default="auto",
-        description="Subdivision ticks between the labels: 'auto' picks month or quarter ticks by the available space, 'month' forces 12 per label interval, 'quarter' forces 4, 'none' disables them.",
-    )
     show_marker: bool = Field(default=True, description="Highlight the current position with a playhead marker on the axis.")
     marker_size_px: int = Field(default=0, ge=0, description="Radius of the marker dot in output pixels (0 derives it from the font size).")
 
@@ -234,17 +234,6 @@ class FaceMovieConfig(BaseModel):
     performance: PerformanceConfig = Field(default_factory=PerformanceConfig)
     metadata: MetadataConfig = Field(default_factory=MetadataConfig)
     timeline: TimelineConfig = Field(default_factory=TimelineConfig)
-
-
-class FaceRegion(BaseModel):
-    """Detected or parsed face region in upright pixel coordinates."""
-
-    person_name: str
-    x: int
-    y: int
-    width: int
-    height: int
-    source: Literal["xmp_sidecar_mwg", "xmp_sidecar_mp", "xmp_embedded_mwg", "xmp_embedded_mp"]
 
 
 class ImageRaw(BaseModel):

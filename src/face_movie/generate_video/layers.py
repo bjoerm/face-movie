@@ -70,7 +70,7 @@ def _prepare_layer(job: LayerJob, config: FaceMovieConfig, target_width: int, ta
         target_width=target_width,
         target_height=target_height,
         mode=config.framing.mode,
-        face_margin=config.alignment.face_margin,
+        focus_on_face=config.alignment.focus_on_face,
     )
     quad = expanded_photo_quad(matrix, rgb.shape[0], rgb.shape[1], config.framing.photo_border_width)
     initial_canvas = None

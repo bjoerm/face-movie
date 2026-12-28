@@ -1,5 +1,5 @@
 # Tidying up
-* Welche weiteren Dateien gibt es, die nicht mehr benötigt werden? 
+* Welche Dateien gibt es, die nicht mehr benötigt werden? 
     * Werden diese z.B. noch gebraucht: inspect_metadata.py, omitted_images.log, reproduction.py, check_moviepy_fx.py, check_moviepy.py
 * Gibt es Codeteile, die nicht mehr benötigt werden?
 
