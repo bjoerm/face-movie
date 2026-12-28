@@ -172,7 +172,7 @@ def test_jennifer_aniston_all_seven_images_chronological(tmp_path: Path, sample_
 
 
 def test_rendered_video_uses_generated_file_name(tmp_path: Path, sample_landmark_detector: LandmarkDetector):
-    """Without an explicit output_path the MP4 lands in output_dir under '<YYYYMMDD> - Jennifer (<x>sec) Face Movie.mp4'."""
+    """Without an explicit output_path the MP4 lands in output_dir under '<YYYYMMDD> - Jennifer (<x>sec, <n>pics) - Face Movie.mp4'."""
     cfg = FaceMovieConfig(
         paths=PathsConfig(input_dir=SAMPLE_IMAGES_DIR, output_dir=tmp_path / "out", recursive=False),
         person=PersonConfig(name="Jennifer Aniston"),
@@ -194,7 +194,7 @@ def test_rendered_video_uses_generated_file_name(tmp_path: Path, sample_landmark
 
     # 7 photos x 1.0 s, no crossfade -> 7 seconds; the date is the run date.
     assert produced.parent == tmp_path / "out"
-    assert produced.name == f"{date.today():%Y%m%d} - Jennifer (7sec) Face Movie.mp4"
+    assert produced.name == f"{date.today():%Y%m%d} - Jennifer (7sec, 7pics) - Face Movie.mp4"
     assert produced.is_file() and produced.stat().st_size > 0
 
 

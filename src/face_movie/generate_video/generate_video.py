@@ -69,18 +69,25 @@ def _sanitize_file_component(component: str) -> str:
     return cleaned.strip(" .")
 
 
-def build_video_filename(person_name: str, duration_seconds: float, run_date: date | None = None) -> str:
+def build_video_filename(
+    person_name: str,
+    duration_seconds: float,
+    num_images: int,
+    run_date: date | None = None,
+) -> str:
     """
-    Build the output file name '<YYYYMMDD> - <first name> (<x>sec) Face Movie.mp4'.
+    Build the output file name '<YYYYMMDD> - <first name> (<x>sec, <n>pics) - Face Movie.mp4'.
 
     The date is the run date - a face movie spans many capture years, so no single photo
-    date describes it - and <x> is the video length in whole seconds (75.4 s -> '75sec').
+    date describes it - <x> is the video length in whole seconds (75.4 s -> '75sec'),
+    and <n> is the number of accepted images rendered into the video.
     """
     day = (run_date or date.today()).strftime("%Y%m%d")
     first = _sanitize_file_component(first_name(person_name))
     parts = [day, first] if first else [day]
     seconds = int(round(max(duration_seconds, 0.0)))
-    return f"{' - '.join(parts)} ({seconds}sec) Face Movie.mp4"
+    count = max(num_images, 0)
+    return f"{' - '.join(parts)} ({seconds}sec, {count}pics) - Face Movie.mp4"
 
 
 def _black_canvas(target_width: int, target_height: int) -> np.ndarray:
@@ -93,6 +100,7 @@ def create_face_movie(
     config: FaceMovieConfig,
     output_path: Path | None = None,
     show_progress: bool = True,
+    timings: dict[str, float] | None = None,
 ) -> Path | None:
     """
     Align accepted images and render an MP4 video with chronological sorting and crossfades.
@@ -188,7 +196,9 @@ def create_face_movie(
         timeline_positions = timeline.positions()
 
     # The duration is only known here, which is where the derived file name is built.
-    target_output = output_path or (config.paths.output_dir / build_video_filename(config.person.name, total_duration))
+    target_output = output_path or (
+        config.paths.output_dir / build_video_filename(config.person.name, total_duration, len(aligned_frames))
+    )
 
     # The timeline burns a marker into a frame, which is expensive, so the frame that a photo is displayed
     # with is burned once and reused for every hold frame. Only the crossfade frames blend two raw aligned
@@ -243,6 +253,10 @@ def create_face_movie(
         clip.close()
 
     encode_s = time.perf_counter() - encode_t0
+    if timings is not None:
+        timings["layers"] = layer_s
+        timings["canvas"] = composite_s
+        timings["encode"] = encode_s
     print(
         f"  Render timings: layers {layer_s:.1f}s | canvas {composite_s:.1f}s | encode {encode_s:.1f}s | total {time.perf_counter() - loop_t0:.1f}s"
     )
