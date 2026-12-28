@@ -8,23 +8,23 @@ import cv2
 import numpy as np
 
 
-def compute_reference_eye_distance(target_height: int, mode: Literal["preserve", "face_crop"], face_margin: float) -> float:
+def compute_reference_eye_distance(target_height: int, mode: Literal["preserve", "face_crop"], focus_on_face: float) -> float:
     """Compute the constant target inter-ocular distance in output pixels."""
     base_ratio = 0.24 if mode == "face_crop" else 0.12
-    return target_height * base_ratio / (1.0 + 0.5 * face_margin)
+    return target_height * base_ratio / (1.0 + 0.5 * (1.0 - focus_on_face))
 
 
 def build_reference_landmarks(
     target_width: int,
     target_height: int,
     mode: Literal["preserve", "face_crop"],
-    face_margin: float,
+    focus_on_face: float,
 ) -> dict[str, tuple[float, float]]:
     """
     Build the canonical 4-point face template in output canvas coordinates.
     Eye line is horizontally centered and placed slightly above vertical center.
     """
-    d_eye = compute_reference_eye_distance(target_height, mode, face_margin)
+    d_eye = compute_reference_eye_distance(target_height, mode, focus_on_face)
     cx = target_width / 2.0
     eye_y = target_height * (0.40 if mode == "face_crop" else 0.36)
 
@@ -41,13 +41,13 @@ def estimate_similarity_transform(
     target_width: int,
     target_height: int,
     mode: Literal["preserve", "face_crop"],
-    face_margin: float,
+    focus_on_face: float,
 ) -> np.ndarray:
     """
     Estimate a 2x3 similarity transform (rotation + uniform scale + translation)
     mapping source face landmarks onto the canonical reference geometry.
     """
-    ref = build_reference_landmarks(target_width, target_height, mode, face_margin)
+    ref = build_reference_landmarks(target_width, target_height, mode, focus_on_face)
     keys = ("left_eye", "right_eye", "nose_tip", "mouth_center")
     src_pts = np.array([src_landmarks[k] for k in keys], dtype=np.float32)
     dst_pts = np.array([ref[k] for k in keys], dtype=np.float32)
@@ -111,7 +111,7 @@ def render_photo_layer(
     target_width: int,
     target_height: int,
     mode: Literal["preserve", "face_crop"],
-    face_margin: float,
+    focus_on_face: float,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """
     Warp image_rgb onto the output canvas.
@@ -119,7 +119,7 @@ def render_photo_layer(
     Returns the similarity matrix, the warped RGB layer, and its coverage mask
     (255 inside the source photo, 0 outside).
     """
-    matrix = estimate_similarity_transform(landmarks, target_width, target_height, mode, face_margin)
+    matrix = estimate_similarity_transform(landmarks, target_width, target_height, mode, focus_on_face)
     ih, iw = image_rgb.shape[:2]
 
     layer = cv2.warpAffine(
@@ -341,7 +341,7 @@ def render_aligned_frame(
     target_height: int,
     mode: Literal["preserve", "face_crop"],
     background: Literal["blurred", "black"],
-    face_margin: float,
+    focus_on_face: float,
     border_width: int = 0,
 ) -> np.ndarray:
     """
@@ -349,7 +349,7 @@ def render_aligned_frame(
     (target_height, target_width, 3) RGB background. Used when previous photos are
     not stacked onto the canvas.
     """
-    matrix, layer, mask = render_photo_layer(image_rgb, landmarks, target_width, target_height, mode, face_margin)
+    matrix, layer, mask = render_photo_layer(image_rgb, landmarks, target_width, target_height, mode, focus_on_face)
 
     if np.all(mask == 255):
         return layer

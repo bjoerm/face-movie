@@ -17,35 +17,6 @@ from PIL import Image, ImageDraw, ImageFont
 
 from face_movie.pydantic_models.pydantic_models import TimelineConfig
 
-# Label steps are snapped to these ladders so the printed values land on round numbers
-# (2000, 2005, 2010, ... for years; Jan, Apr, Jul, Oct for months).
-_YEAR_LABEL_STEPS: tuple[int, ...] = (1, 2, 5, 10, 20, 25, 50, 100, 200, 250, 500, 1000, 2000, 2500, 5000)
-_MONTH_LABEL_STEPS: tuple[int, ...] = (1, 2, 3, 4, 6, 12)
-
-# Preferred modern sans-serif fonts across Windows, macOS, and Linux.
-_FONT_CANDIDATES: tuple[str, ...] = (
-    "segoeui.ttf",
-    "C:/Windows/Fonts/segoeui.ttf",
-    "C:/Windows/Fonts/arial.ttf",
-    "C:/Windows/Fonts/calibri.ttf",
-    "/System/Library/Fonts/SFNS.ttf",
-    "/System/Library/Fonts/Supplemental/Arial.ttf",
-    "/System/Library/Fonts/Helvetica.ttc",
-    "/usr/share/fonts/truetype/inter/Inter-Regular.ttf",
-    "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
-    "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
-    "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
-)
-
-# Subtle opacities for the modern minimal style.
-_TRACK_OPACITY = 0.30
-_PHOTO_TICK_STEP_OPACITY = 0.42
-_PHOTO_TICK_MAX_OPACITY = 0.80
-_LABEL_OPACITY = 0.94
-_LABEL_SHADOW_OPACITY = 0.35
-_GLOW_PEAK_OPACITY = 0.28
-
-
 def hex_to_rgb(value: str) -> tuple[float, float, float]:
     """Convert an HTML hex colour ('#aabbcc' or '#abc') into an RGB float triple in 0..255."""
     body = value.lstrip("#")
@@ -56,7 +27,20 @@ def hex_to_rgb(value: str) -> tuple[float, float, float]:
 
 def _load_label_font(size_px: int) -> ImageFont.FreeTypeFont | ImageFont.ImageFont | None:
     """Load the first available crisp TrueType sans-serif font, or fall back cleanly."""
-    for candidate in _FONT_CANDIDATES:
+    font_candidates = (
+        "segoeui.ttf",
+        "C:/Windows/Fonts/segoeui.ttf",
+        "C:/Windows/Fonts/arial.ttf",
+        "C:/Windows/Fonts/calibri.ttf",
+        "/System/Library/Fonts/SFNS.ttf",
+        "/System/Library/Fonts/Supplemental/Arial.ttf",
+        "/System/Library/Fonts/Helvetica.ttc",
+        "/usr/share/fonts/truetype/inter/Inter-Regular.ttf",
+        "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
+        "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+    )
+    for candidate in font_candidates:
         try:
             if Path(candidate).is_absolute() and not Path(candidate).exists():
                 continue
@@ -136,6 +120,14 @@ class TimelineOverlay:
       tick marks rendered once along the track at each photo's capture position.
     """
 
+    # Subtle opacities for the modern minimal style.
+    TRACK_OPACITY = 0.30
+    PHOTO_TICK_STEP_OPACITY = 0.42
+    PHOTO_TICK_MAX_OPACITY = 0.80
+    LABEL_OPACITY = 0.94
+    LABEL_SHADOW_OPACITY = 0.35
+    GLOW_PEAK_OPACITY = 0.28
+
     def __init__(self, config: TimelineConfig, frame_width: int, frame_height: int, capture_dates: list[datetime]) -> None:
         if not capture_dates:
             raise ValueError("TimelineOverlay needs at least one capture date.")
@@ -168,7 +160,6 @@ class TimelineOverlay:
         self.tick_len = cfg.tick_length_px or max(4, int(round(self.font * 0.32)))
         self.marker_r = cfg.marker_size_px or max(5, int(round(self.font * 0.30)))
         self.gap = max(4, int(round(self.pad * 0.42)))
-        self.tick_thick = max(1, int(round(self.axis_t * 0.25)))
         self.font_scale = self.font / 20.0
         self.font_thick = max(1, int(round(self.font * 0.06)))
 
@@ -257,76 +248,12 @@ class TimelineOverlay:
                 return True
         return False
 
-    def _tick_subdivisions(self) -> int:
-        """How many minor ticks fit between two major ticks for the configured tick mode."""
-        cfg = self.config
-        if cfg.tick_mode == "none":
-            return 0
-        if cfg.tick_mode == "month":
-            return 12 if self.major_unit == "year" else 1
-        if cfg.tick_mode == "quarter":
-            return 4
-
-        min_spacing = max(3.0, self.font * 0.18)
-        if self.major_unit == "year":
-            if self.unit_w / 12.0 >= min_spacing:
-                return 12
-            return 4 if self.unit_w / 4.0 >= min_spacing else 0
-        return 4 if self.unit_w / 4.0 >= min_spacing else 0
-
-    def _major_tick_xs(self) -> list[int]:
-        return [int(round(self.axis_x0 + i * self.unit_w)) for i in range(self.major_count + 1)]
-
-    def _minor_tick_xs(self, subdivisions: int) -> list[int]:
-        if subdivisions <= 1:
-            return []
-        xs: list[int] = []
-        for i in range(self.major_count):
-            for j in range(1, subdivisions):
-                xs.append(int(round(self.axis_x0 + (i + j / subdivisions) * self.unit_w)))
-        return xs
-
     def _place_single_label(self, index: int, text: str) -> tuple[int, str]:
         """Centre a single label in its interval, clamped so nothing is cut off at the axis ends."""
         width = self._text_width(text)
         center = self.axis_x0 + (index + 0.5) * self.unit_w
         center = min(max(center, self.axis_x0 + width / 2.0), self.axis_x1 - width / 2.0)
         return (int(round(center - width / 2.0)), text)
-
-    def _label_placements(self, texts: list[str], step: int, min_gap: int = 0) -> list[tuple[int, str]]:
-        """
-        Always include the first and last labels, plus non-conflicting round-number interior labels.
-
-        For years, interior labels land on exact multiples of ``step`` (e.g. 1990, 1995, 2000, ...)
-        regardless of which years have photos or what year the axis starts on.
-        """
-        if not texts:
-            return []
-        first_item = self._place_single_label(0, texts[0])
-        if len(texts) == 1:
-            return [first_item]
-
-        last_idx = len(texts) - 1
-        last_item = self._place_single_label(last_idx, texts[last_idx])
-        first_right = first_item[0] + self._text_width(first_item[1])
-        last_left = last_item[0]
-
-        if last_left - first_right < min_gap * 0.5:
-            return [first_item]
-
-        placements: list[tuple[int, str]] = [first_item]
-        prev_right = first_right
-        for i in range(1, last_idx):
-            is_on_step = ((self.axis_start.year + i) % step == 0) if self.major_unit == "year" else (i % step == 0)
-            if not is_on_step:
-                continue
-            cand = self._place_single_label(i, texts[i])
-            cand_right = cand[0] + self._text_width(cand[1])
-            if cand[0] - prev_right >= min_gap and last_left - cand_right >= min_gap:
-                placements.append(cand)
-                prev_right = cand_right
-        placements.append(last_item)
-        return placements
 
     def _render_label_mask(self, width: int, height: int, baseline: int) -> np.ndarray:
         """Render the placed labels into a float32 anti-aliased alpha mask in 0..1."""
@@ -371,11 +298,10 @@ class TimelineOverlay:
 
         # Rounded translucent track.
         track_mask = _draw_rounded_bar_mask(w, h, self.axis_x0, self.axis_x1, self.axis_center, self.axis_t)
-        rgb, alpha = _alpha_over(rgb, alpha, axis_rgb, track_mask * _TRACK_OPACITY)
+        rgb, alpha = _alpha_over(rgb, alpha, axis_rgb, track_mask * self.TRACK_OPACITY)
 
         texts = self._label_texts()
         self.label_step, self.labels = self._label_step_and_placements(texts)
-        self.tick_subdivisions = 0
         self.photo_tick_count = 0
 
         # Draw only a single set of subtle photo-density tick marks in "minimal_ticks" mode;
@@ -387,8 +313,8 @@ class TimelineOverlay:
             for pos in self.positions():
                 px = int(round(min(max(pos, self.axis_x0), self.axis_x1)))
                 photo_alpha[tick_top : tick_bottom + 1, px] = np.minimum(
-                    photo_alpha[tick_top : tick_bottom + 1, px] + _PHOTO_TICK_STEP_OPACITY,
-                    _PHOTO_TICK_MAX_OPACITY,
+                    photo_alpha[tick_top : tick_bottom + 1, px] + self.PHOTO_TICK_STEP_OPACITY,
+                    self.PHOTO_TICK_MAX_OPACITY,
                 )
                 self.photo_tick_count += 1
             rgb, alpha = _alpha_over(rgb, alpha, label_rgb, photo_alpha)
@@ -402,8 +328,8 @@ class TimelineOverlay:
             shadow_mask[1:, :] = label_mask[:-1, :]
             label_luma = float(0.299 * label_rgb[0] + 0.587 * label_rgb[1] + 0.114 * label_rgb[2])
             shadow_color = np.full(3, 255.0 if label_luma < 128.0 else 0.0, dtype=np.float32)
-            rgb, alpha = _alpha_over(rgb, alpha, shadow_color, shadow_mask * _LABEL_SHADOW_OPACITY)
-        rgb, alpha = _alpha_over(rgb, alpha, label_rgb, label_mask * _LABEL_OPACITY)
+            rgb, alpha = _alpha_over(rgb, alpha, shadow_color, shadow_mask * self.LABEL_SHADOW_OPACITY)
+        rgb, alpha = _alpha_over(rgb, alpha, label_rgb, label_mask * self.LABEL_OPACITY)
 
         self.static_rgb = np.clip(rgb, 0, 255).astype(np.float32)
         self.static_alpha = np.clip(alpha, 0.0, 1.0).astype(np.float32)
@@ -417,7 +343,7 @@ class TimelineOverlay:
         glow_r = max(self.marker_r + 3, int(round(self.marker_r * 2.2)))
         yy, xx = np.ogrid[-glow_r : glow_r + 1, -glow_r : glow_r + 1]
         dist = np.sqrt(xx * xx + yy * yy).astype(np.float32) / float(glow_r)
-        glow = np.clip(1.0 - dist, 0.0, 1.0) ** 2.0 * _GLOW_PEAK_OPACITY
+        glow = np.clip(1.0 - dist, 0.0, 1.0) ** 2.0 * self.GLOW_PEAK_OPACITY
         self.glow_r = glow_r
         self.glow_mask = glow[..., None]
 
