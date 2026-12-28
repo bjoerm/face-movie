@@ -227,26 +227,33 @@ class TimelineOverlay:
 
     def _label_step_and_placements(self, texts: list[str]) -> tuple[int, list[tuple[int, str]]]:
         """
-        Grow the label step until the printed labels neither overlap each other nor touch the band edges.
+        Choose the highest number of evenly distributed labels that fit without overlapping.
 
-        The first and last labels (oldest and youngest photo years) are always pinned when they fit,
-        and interior labels are snapped to a nice-number step with conflict filtering.
+        The first and last labels (oldest and youngest photo years) are always pinned, and
+        all consecutive gaps differ by at most 1 interval so the spacing looks uniform.
         """
+        if len(texts) <= 1:
+            return 1, [self._place_single_label(0, texts[0])] if texts else []
+
         widest = max(self._text_width(text) for text in texts)
-        min_gap = max(4, int(round(self.font * 0.55)))
-        max_labels = max(1, int(self.axis_w // max(1, widest + min_gap)))
-        needed = math.ceil(self.major_count / max_labels)
-        ladder = _YEAR_LABEL_STEPS if self.major_unit == "year" else _MONTH_LABEL_STEPS
-        first = next((i for i, step in enumerate(ladder) if step >= needed), len(ladder) - 1)
-        for step in ladder[first:]:
-            placements = self._label_placements(texts, step, min_gap)
+        min_gap = max(6, int(round(self.font * 0.65)))
+        max_labels = max(2, min(len(texts), int(self.axis_w // max(1, widest + min_gap))))
+        last_idx = len(texts) - 1
+
+        for count in range(max_labels, 1, -1):
+            indices = [int(round(j * last_idx / (count - 1))) for j in range(count)]
+            # Deduplicate while preserving order in case rounding merges adjacent indices.
+            unique_indices = list(dict.fromkeys(indices))
+            placements = [self._place_single_label(i, texts[i]) for i in unique_indices]
             if not self._labels_conflict(placements, min_gap):
+                step = max(1, int(round(last_idx / max(1, len(unique_indices) - 1))))
                 return step, placements
-        return ladder[-1], self._label_placements(texts, ladder[-1], min_gap)
+
+        return last_idx, [self._place_single_label(0, texts[0])]
 
     def _labels_conflict(self, placements: list[tuple[int, str]], min_gap: int) -> bool:
         for (x1, t1), (x2, _) in zip(placements, placements[1:]):
-            if x2 - (x1 + self._text_width(t1)) < min_gap * 0.5:
+            if x2 - (x1 + self._text_width(t1)) < min_gap:
                 return True
         return False
 
@@ -287,7 +294,12 @@ class TimelineOverlay:
         return (int(round(center - width / 2.0)), text)
 
     def _label_placements(self, texts: list[str], step: int, min_gap: int = 0) -> list[tuple[int, str]]:
-        """Always include the first and last labels, plus non-conflicting interior labels on the step."""
+        """
+        Always include the first and last labels, plus non-conflicting round-number interior labels.
+
+        For years, interior labels land on exact multiples of ``step`` (e.g. 1990, 1995, 2000, ...)
+        regardless of which years have photos or what year the axis starts on.
+        """
         if not texts:
             return []
         first_item = self._place_single_label(0, texts[0])
@@ -304,7 +316,10 @@ class TimelineOverlay:
 
         placements: list[tuple[int, str]] = [first_item]
         prev_right = first_right
-        for i in range(step, last_idx, step):
+        for i in range(1, last_idx):
+            is_on_step = ((self.axis_start.year + i) % step == 0) if self.major_unit == "year" else (i % step == 0)
+            if not is_on_step:
+                continue
             cand = self._place_single_label(i, texts[i])
             cand_right = cand[0] + self._text_width(cand[1])
             if cand[0] - prev_right >= min_gap and last_left - cand_right >= min_gap:

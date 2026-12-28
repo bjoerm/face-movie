@@ -150,6 +150,19 @@ def test_first_and_last_photo_years_are_always_labeled():
     assert texts[-1] == "2026"
 
 
+def test_year_labels_are_evenly_distributed_between_first_and_last():
+    """Printed years must start at the first photo year, end at the last, and have near-equal gaps."""
+    dates = [datetime(1985, 4, 1), datetime(2026, 12, 4)]
+    overlay = TimelineOverlay(TimelineConfig(style="minimal"), 1200, 1600, dates)
+    years = [int(text) for _, text in overlay.labels]
+
+    assert years[0] == 1985
+    assert years[-1] == 2026
+    assert len(years) >= 5
+    gaps = [b - a for a, b in zip(years, years[1:])]
+    assert max(gaps) - min(gaps) <= 1, f"expected evenly distributed gaps, got {gaps} for {years}"
+
+
 def test_translucent_backdrop_rectangle_covers_band():
     overlay = TimelineOverlay(TimelineConfig(style="minimal"), 1280, 720, [datetime(2005, 3, 14), datetime(2015, 12, 31)])
 
