@@ -26,7 +26,7 @@ from face_movie.generate_video.framing import (
     render_stacked_frame,
 )
 from face_movie.generate_video.generate_video import build_video_filename, compute_total_video_duration, sort_images_chronologically
-from face_movie.main import load_config
+from face_movie.main import _format_duration, load_config, print_performance_summary
 from face_movie.pydantic_models.pydantic_models import FaceMovieConfig, FramingConfig, ImageRaw, ImageRefined, PerformanceConfig, PersonConfig, QualityConfig
 from tests.test_metadata import SAMPLE_MWG_XMP, _make_jpeg_bytes
 
@@ -529,21 +529,64 @@ def test_chronological_sort_and_duration_math(tmp_path: Path):
 
 
 def test_generated_video_filename():
-    """'<YYYYMMDD> - <first name> (<x>sec) Face Movie.mp4' with the run date and whole seconds."""
-    assert build_video_filename("Jennifer Aniston", 75.0, run_date=datetime(2026, 12, 21).date()) == "20261221 - Jennifer (75sec) Face Movie.mp4"
+    """'<YYYYMMDD> - <first name> (<x>sec, <n>pics) - Face Movie.mp4' with the run date, whole seconds, and image count."""
+    assert (
+        build_video_filename("Jennifer Aniston", 75.0, 354, run_date=datetime(2026, 12, 21).date())
+        == "20261221 - Jennifer (75sec, 354pics) - Face Movie.mp4"
+    )
 
     # Only the given name of a 'Firstname Lastname' face tag is used; single-token tags stay as they are.
-    assert build_video_filename("Cher", 0.4, run_date=datetime(2026, 1, 5).date()) == "20260105 - Cher (0sec) Face Movie.mp4"
+    assert (
+        build_video_filename("Cher", 0.4, 1, run_date=datetime(2026, 1, 5).date())
+        == "20260105 - Cher (0sec, 1pics) - Face Movie.mp4"
+    )
 
     # Seconds are rounded to whole numbers.
-    assert build_video_filename("Jean-Marie Le Pen", 87.6, run_date=datetime(2026, 12, 21).date()) == "20261221 - Jean-Marie (88sec) Face Movie.mp4"
+    assert (
+        build_video_filename("Jean-Marie Le Pen", 87.6, 42, run_date=datetime(2026, 12, 21).date())
+        == "20261221 - Jean-Marie (88sec, 42pics) - Face Movie.mp4"
+    )
 
     # Characters a Windows file name cannot carry are dropped, umlauts survive.
-    assert build_video_filename('Fo<>"bar Baz', 10.0, run_date=datetime(2026, 12, 21).date()) == "20261221 - Fo bar (10sec) Face Movie.mp4"
-    assert build_video_filename("Müller", 10.0, run_date=datetime(2026, 12, 21).date()) == "20261221 - Müller (10sec) Face Movie.mp4"
+    assert (
+        build_video_filename('Fo<>"bar Baz', 10.0, 7, run_date=datetime(2026, 12, 21).date())
+        == "20261221 - Fo bar (10sec, 7pics) - Face Movie.mp4"
+    )
+    assert (
+        build_video_filename("Müller", 10.0, 7, run_date=datetime(2026, 12, 21).date())
+        == "20261221 - Müller (10sec, 7pics) - Face Movie.mp4"
+    )
 
     # A name without a usable token falls back to the date only.
-    assert build_video_filename('""', 10.0, run_date=datetime(2026, 12, 21).date()) == "20261221 (10sec) Face Movie.mp4"
+    assert (
+        build_video_filename('""', 10.0, 7, run_date=datetime(2026, 12, 21).date())
+        == "20261221 (10sec, 7pics) - Face Movie.mp4"
+    )
+
+
+def test_format_duration_and_performance_summary(capsys):
+    assert _format_duration(5.2) == "5 sec"
+    assert _format_duration(78.4) == "78 sec"
+    assert _format_duration(214.0, use_minutes=True) == "3min, 34 sec"
+    assert _format_duration(45.0, use_minutes=True) == "45 sec"
+    assert _format_duration(-1.0) == "0 sec"
+
+    print_performance_summary(
+        [
+            ("Start up", 5.0),
+            ("Reading images", 18.0),
+            ("Checking images", 60.0),
+            ("Pre-processing of the images", 43.0),
+            ("Rendering face movie", 54.0),
+        ],
+        180.0,
+    )
+    out = capsys.readouterr().out
+    assert "Start up (5 sec)" in out
+    assert "Checking images (60 sec)" in out
+    assert "Pre-processing of the images (43 sec)" in out
+    assert "Rendering face movie (54 sec)" in out
+    assert "=== Total: 3min, 0 sec ===" in out
 
 
 def test_invalid_config_errors(tmp_path: Path):

@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+import time
 import tomllib
 from pathlib import Path
 from typing import Any
@@ -142,6 +143,23 @@ def print_summary(result: CheckResult, dry_run: bool = False) -> None:
                 print(f"  - {ex.path} | {ex.reason_code}: {ex.reason_message}")
 
 
+def _format_duration(seconds: float, *, use_minutes: bool = False) -> str:
+    """Format an elapsed duration in whole seconds, optionally switching to 'Xmin, Y sec'."""
+    total_sec = int(round(max(seconds, 0.0)))
+    if use_minutes and total_sec >= 60:
+        minutes, secs = divmod(total_sec, 60)
+        return f"{minutes}min, {secs} sec"
+    return f"{total_sec} sec"
+
+
+def print_performance_summary(steps: list[tuple[str, float]], total_seconds: float) -> None:
+    """Print a concise per-step runtime overview and total elapsed time."""
+    print("\n--- Performance Summary ---")
+    for label, elapsed in steps:
+        print(f"  * {label} ({_format_duration(elapsed)})")
+    print(f"  * === Total: {_format_duration(total_seconds, use_minutes=True)} ===")
+
+
 def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Create an aligned face-movie MP4 from digiKam-tagged photos.")
     parser.add_argument("--config", type=Path, default=Path("config.toml"), help="Path to TOML configuration file.")
@@ -160,6 +178,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
+    run_t0 = time.perf_counter()
+    perf_steps: list[tuple[str, float]] = []
+
     parser = build_arg_parser()
     args = parser.parse_args(argv)
 
@@ -221,7 +242,9 @@ def main(argv: list[str] | None = None) -> int:
     else:
         print(f"Input folder  : {config.paths.input_dir} (recursive={config.paths.recursive})")
     print(f"CPU workers   : {resolve_cpu_workers(config)}")
+    perf_steps.append(("Start up", time.perf_counter() - run_t0))
 
+    read_t0 = time.perf_counter()
     dropped_by_exclude: list[tuple[Path, list[str]]] = []
     try:
         if config.paths.input_source == "digikam_db":
@@ -256,12 +279,15 @@ def main(argv: list[str] | None = None) -> int:
     except (DigiKamDatabaseError, RuntimeError) as exc:
         print(f"Database error: {exc}", file=sys.stderr)
         return 1
+    perf_steps.append(("Reading images", time.perf_counter() - read_t0))
 
+    check_t0 = time.perf_counter()
     try:
         result = check_and_process_images(images_raw, config)
     except FileNotFoundError as exc:
         print(f"Model error: {exc}", file=sys.stderr)
         return 1
+    perf_steps.append(("Checking images", time.perf_counter() - check_t0))
 
     print_summary(result, dry_run=args.dry_run)
 
@@ -270,10 +296,12 @@ def main(argv: list[str] | None = None) -> int:
         print(f"Report saved to: {report_file}")
 
     if args.dry_run:
+        print_performance_summary(perf_steps, time.perf_counter() - run_t0)
         return 0
 
     if not result.accepted:
         print("No accepted images remaining after filtering/QA; skipping video rendering.")
+        print_performance_summary(perf_steps, time.perf_counter() - run_t0)
         return 0
 
     expected_duration = compute_total_video_duration(
@@ -283,15 +311,26 @@ def main(argv: list[str] | None = None) -> int:
         config.video.transition_seconds,
     )
     # Build the name once here so the printed path and the written file can never differ.
-    out_path = config.paths.output_dir / build_video_filename(config.person.name, expected_duration)
+    out_path = config.paths.output_dir / build_video_filename(config.person.name, expected_duration, len(result.accepted))
     print(f"\nRendering {len(result.accepted)} images -> {out_path} ({expected_duration:.2f}s @ {config.video.fps} fps)...")
+    render_timings: dict[str, float] = {}
+    render_t0 = time.perf_counter()
     try:
-        out_path = create_face_movie(result.accepted, config, output_path=out_path)
+        out_path = create_face_movie(result.accepted, config, output_path=out_path, timings=render_timings)
     except RuntimeError as exc:
         print(f"Video error: {exc}", file=sys.stderr)
         return 1
 
+    if render_timings:
+        preprocess_s = render_timings.get("layers", 0.0) + render_timings.get("canvas", 0.0)
+        encode_s = render_timings.get("encode", 0.0)
+        perf_steps.append(("Pre-processing of the images", preprocess_s))
+        perf_steps.append(("Rendering face movie", encode_s))
+    else:
+        perf_steps.append(("Rendering face movie", time.perf_counter() - render_t0))
+
     print(f"Video saved to: {out_path}")
+    print_performance_summary(perf_steps, time.perf_counter() - run_t0)
     return 0
 
 

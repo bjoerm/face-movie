@@ -19,11 +19,11 @@ mkdir -p models
 curl -L -o models/face_landmarker.task https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task
 ```
 
-Place your photos into `input/`, adjust `config.toml`, and run:
+Place your photos into `input/`, adjust `config.toml` OR point `config.toml` to your DigiKam Database (it reads only), and run:
 
 ```bash
-uv run face-movie --dry-run   # Inspect metadata, regions, and QA without rendering video
 uv run face-movie             # Render the MP4 into output/ and write output/report.json
+uv run face-movie --dry-run   # Inspect metadata, regions, and QA without rendering video
 ```
 
 Individual options can be overridden via CLI flags (e.g., `uv run face-movie --person "Jennifer Aniston" --mode face_crop`).
