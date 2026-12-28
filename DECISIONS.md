@@ -106,3 +106,17 @@ Please use the following example format as a template to document relevant archi
 - **Question:** User preferred a white progress bar over a transparent grey backdrop that blurs the video behind it, asked to remove the moving vertical tick above the playhead circle, and wanted the first and last photo years (e.g. `1981` and `2026`) always shown.
 - **Decision:** Switch to white foreground colors (`#ffffff` progress bar/marker, `#f8fafc` labels, `#f1f5f9` translucent track) over a frosted neutral mid-grey backdrop (`#4b5563` at `0.42` opacity) blurred via a fast 4x downscale -> `cv2.GaussianBlur` -> upscale pass restricted to the band ROI. Remove the vertical hairline stem above the playhead dot. Pin the first and last label indices (`0` and `len-1`) in `_label_placements()` while filtering interior step labels for `min_gap` clearance against both neighbors.
 - **Rejected:** Full-resolution large-sigma Gaussian blur per frame (slower for identical frosted appearance); relying solely on `i % step == 0` for labels (could omit the last photo's year when the span wasn't divisible by `step`).
+
+## 2026-12-28 16:20 - Snap interior timeline year labels to round multiples of step (Id: 15) - superseded by Id 16
+- **Agent/Model**: Gemini Helium (Medium)
+- **Scope:** `src/face_movie/generate_video/timeline.py`, `tests/test_timeline.py`
+- **Question:** After pinning the first and last photo years (Id 14), interior labels used `range(step, last_idx, step)` which offset from `first_year` (e.g. `1984, 1989, 1994, ...`) instead of printing a natural round sequence.
+- **Decision:** Keep the first and last photo years pinned, and select interior year labels where `(axis_start.year + i) % step == 0` (e.g. `1984, 1990, 1995, 2000, ..., 2026`), still filtered by `min_gap` clearance against both neighbors.
+- **Rejected:** Offsetting interior labels from `first_year` (produces awkward sequences like `1989, 1994, 1999` whenever the first photo isn't in a round year).
+
+## 2026-12-28 16:28 - Evenly distributed timeline labels between pinned endpoints (Id: 16)
+- **Agent/Model**: Gemini Helium (Medium)
+- **Scope:** `src/face_movie/generate_video/timeline.py`, `tests/test_timeline.py`
+- **Question:** Round-number ladder steps jumped from 5 to 10 years at `1200x1600` (`needed = 6`), which combined with edge `min_gap` pruning left only `1985, 2000, 2010, 2026` with uneven gaps and unused space.
+- **Decision:** Select the largest count `k` of labels (`max_labels` down to `2`) placed at `round(j * last_idx / (k - 1))` that clears `min_gap` between every clamped consecutive pair. This always pins the first and last accepted photo years, fills the available width cleanly, and guarantees consecutive year gaps differ by at most 1 year (e.g. `1985, 1991, 1997, 2003, 2008, 2014, 2020, 2026`).
+- **Rejected:** Nice-number step ladder jumping `5 -> 10` (leaves large empty regions and uneven end gaps when endpoints are pinned).
