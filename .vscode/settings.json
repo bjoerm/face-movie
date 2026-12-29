@@ -42,7 +42,8 @@
     "commandCenter.foreground": "#15202b",
     "statusBar.debuggingBackground": "#c9d478",
     "statusBar.debuggingForeground": "#15202b",
-    "statusBar.inactiveBackground": "#c9d478"
+    "statusBar.inactiveBackground": "#c9d478",
+    "modernActivityBarItem.activeForeground": "#15202b"
   },
   "peacock.color": "#c9d478",
   "python.testing.pytestArgs": [

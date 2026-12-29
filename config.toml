@@ -11,16 +11,25 @@ digikam_db_path = "C:/digikam/digikam4.db" # Path to the digiKam SQLite database
 digikam_album_root = "none" # Optional fixed root folder of the digiKam albums. "none" resolves it automatically from the AlbumRoots table.
 
 [person]
-name = "Jonas Menke" # Exact person name from the digiKam face tags (without the "People/" prefix).
+name = "Jennifer Aniston" # Exact person name from the digiKam face tags (without the "People/" prefix).
 exclude = [] # Default: []. Skip photos that also show any of these persons, so the target person never appears together with them.
 
+[quality]
+max_images_per_same_quarter = 4 # Maximum number of accepted photos per calendar quarter. Not recommended: Set to "none" or comment out for unlimited. In "digikam_db" mode this also limits how many photos per quarter are read and checked at all.
+min_face_size_px = 250 # Minimum face region size (width and height) in source pixels.
+max_upscale_factor = 2 # Maximum upscale factor from source inter-ocular distance to target size (prevents heavy pixelation).
+check_visibility = true # Check landmark plausibility and reject excessive head tilt or rotation.
+check_blur = false # Enable an extra face sharpness check using Laplacian variance (still unreliable for old scanned photos).
+skip_similar_images = true # Skip near-identical photos taken within 24 hours based on capture date.
+pick_high_rated_images = true # In "digikam_db" mode: prefer digiKam star ratings 4/5 when sampling photos to check; fill the rest of the quarter quota randomly from unrated or low-rated (1-3 stars) photos.
+
 [video]
-width = 1200 # Video width in pixels.
-height = 1600 # Video height in pixels.
+width = 600 # Video width in pixels.
+height = 800 # Video height in pixels.
 fps = 30 # Video frame rate in frames per second.
-seconds_per_photo = 0.3 # Default: 0.3. Fully visible display time per photo in seconds (excluding crossfade).
+seconds_per_photo = 0.075 # Default: 0.3. Fully visible display time per photo in seconds (excluding crossfade).
+transition_seconds = 0.075 # Default: 0.2. Duration of the smooth crossfade between consecutive photos in seconds.
 transition = "crossfade" # Transition type between photos ("crossfade" or "none").
-transition_seconds = 0.2 # Default: 0.2. Duration of the smooth crossfade between consecutive photos in seconds.
 format = "mp4" # Output container format of the video.
 codec = "libx264" # FFmpeg video codec used for encoding.
 encode_preset = "medium" # libx264 speed preset ("ultrafast".."veryslow"). Faster presets encode quicker at the cost of a larger file; "medium" is the libx264 default.
@@ -35,20 +44,9 @@ background_dim = 0.9 # Brightness factor of the accumulated background photos in
 photo_border_width = 20 # White frame outside each photo in output pixels (0 disables it).
 
 [alignment]
-# Controls how tightly the video zooms in on the face (0.0 to 1.0; default: 0.75).
-# Values closer to 1.0 zoom closer onto the face, while values closer to 0.0 show more of the surrounding photo.
-focus_on_face = 0.9
+focus_on_face = 1 # Controls how tightly the video zooms in on the face (0.0 to 1.0; default: 0.75). Values closer to 1.0 zoom closer onto the face, while values closer to 0.0 show more of the surrounding photo.
 save_aligned_images = false # Also save aligned individual frames as PNG files.
 save_debug_images = false # Save debug images showing the digiKam region and detected landmarks.
-
-[quality]
-min_face_size_px = 75 # Minimum face region size (width and height) in source pixels.
-max_upscale_factor = 2 # Maximum upscale factor from source inter-ocular distance to target size (prevents heavy pixelation).
-check_visibility = true # Check landmark plausibility and reject excessive head tilt or rotation.
-check_blur = false # Enable an extra face sharpness check using Laplacian variance (still unreliable for old scanned photos).
-skip_similar_images = true # Skip near-identical photos taken within 24 hours based on capture date.
-pick_high_rated_images = true # In "digikam_db" mode: prefer digiKam star ratings 4/5 when sampling photos to check; fill the rest of the quarter quota randomly from unrated or low-rated (1-3 stars) photos.
-max_images_per_same_quarter = 2 # Maximum number of accepted photos per calendar quarter. Set to "none" or comment out for unlimited. In "digikam_db" mode this also limits how many photos per quarter are read and checked at all.
 
 [performance]
 cpu_workers = "auto" # Worker processes for the parallel stages ("Checking images" and "Preparing photo layers"). "auto" uses all CPU cores but one (minimum 1); set a number like 4 to limit it, or 1 to run single-threaded.
