@@ -122,3 +122,24 @@ Please use the following example format as a template to document relevant archi
 - **Question:** Round-number ladder steps jumped from 5 to 10 years at `1200x1600` (`needed = 6`), which combined with edge `min_gap` pruning left only `1985, 2000, 2010, 2026` with uneven gaps and unused space.
 - **Decision:** Select the largest count `k` of labels (`max_labels` down to `2`) placed at `round(j * last_idx / (k - 1))` that clears `min_gap` between every clamped consecutive pair. This always pins the first and last accepted photo years, fills the available width cleanly, and guarantees consecutive year gaps differ by at most 1 year (e.g. `1985, 1991, 1997, 2003, 2008, 2014, 2020, 2026`).
 - **Rejected:** Nice-number step ladder jumping `5 -> 10` (leaves large empty regions and uneven end gaps when endpoints are pinned).
+
+## 2027-01-02 05:20 - Configurable sampling seed defaulting to random (Id: 17)
+- **Agent/Model**: Gemini Helium (Medium)
+- **Scope:** `src/face_movie/pydantic_models/**`, `src/face_movie/check_images/check_images.py`, `config.toml`
+- **Question:** Id 6 derived a fixed SHA-256 seed from `person.name`, `pick_high_rated_images`, and sorted paths, so consecutive runs for the same person always selected the exact same photos even when unrated/low-rated alternatives existed.
+- **Decision:** Replaced the hardcoded `_sampling_seed()` hash with `quality.sampling_seed: int | None = None` (`"random"` / `"none"` / `""` -> `None` -> unseeded `random.Random()` for fresh randomness on each run; integer -> `random.Random(seed)` for reproducible reruns). High-rated (4/5 star) preference and per-quarter pooling are unchanged.
+- **Rejected:** Keeping a hardcoded fixed seed (prevented users from getting varied videos across consecutive runs).
+
+## 2027-01-02 15:10 - Reuse worker pool and over-fetch refill rounds (Id: 18)
+- **Agent/Model**: Gemini Helium (Medium)
+- **Scope:** `src/face_movie/check_images/check_images.py`, `tests/test_digikam_db.py`
+- **Question:** Quarter-sampling refill rounds slowed down sharply when only a few images were still missing (e.g. 2-6 images per round taking ~2-3 s each across 40+ rounds).
+- **Decision:** Reuse a single `ProcessPoolExecutor` across round 0 and all refill rounds inside `check_and_process_images()` (so Windows `spawn` workers keep their loaded MediaPipe `LandmarkDetector` alive instead of restarting every round), and pass `min_batch=workers` to `_QuarterSampler.next_batch()` during refill rounds so extra candidates are distributed round-robin across open quarters to keep all cores busy. Each quarter's candidates stay contiguous in pool order, and surplus results after a quarter hits `limit` are skipped via `_QuarterSampler.is_full()` before acceptance/exclusion accounting so high-rated priority is preserved.
+- **Rejected:** Over-fetching on round 0 as well (would read extra files unnecessarily for quarters that already settle on the first pass); accepting surplus candidates and letting `apply_quarter_limit()` drop them randomly (would allow lower-rated over-fetched photos to displace higher-rated ones).
+
+## 2027-01-02 16:30 - Two-stage near-duplicate check with ORB + RANSAC (Id: 19)
+- **Agent/Model**: Gemini Helium (Medium)
+- **Scope:** `src/face_movie/check_images/check_images.py`, `tests/test_framing_and_qa.py`
+- **Question:** The 32×32 zero-mean L2-normalized grayscale cosine similarity check (threshold `0.95`, 24 h window) missed 5 of 12 real near-duplicate pairs in `temp_similar_images` due to crops (8–22%), slight scan shifts/zoom/tilt, and burst-shot motion.
+- **Decision:** Keep the 32×32 cosine fingerprint as stage 1 (fast path for exact copies, color/gamma shifts, and flat images) and add a stage-2 geometric check using picklable ORB features (long side `320` px preserving aspect ratio, `CLAHE(clipLimit=2.0, tileGridSize=(8, 8))`, `nfeatures=500`), Lowe's ratio test (`0.75`), and `cv2.estimateAffinePartial2D` RANSAC (`ransacReprojThreshold=5.0`, scale sanity check `[0.4, 2.5]`, `SIMILARITY_MIN_INLIERS = 15`). Uses only `cv2` (no new dependencies) and keeps the 24 h window intact.
+- **Rejected:** Lowering the 32×32 cosine threshold (the hardest positive `G1 vs G2` scored `0.4459`, below cross-group negatives up to `0.6006`); adding a perceptual-hash library or neural embedding model (extra dependency/cost while ORB+RANSAC already separates all real positives `28–329` inliers from all negatives `≤ 5` inliers).

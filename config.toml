@@ -11,17 +11,19 @@ digikam_db_path = "C:/digikam/digikam4.db" # Path to the digiKam SQLite database
 digikam_album_root = "none" # Optional fixed root folder of the digiKam albums. "none" resolves it automatically from the AlbumRoots table.
 
 [person]
-name = "Jennifer Aniston" # Exact person name from the digiKam face tags (without the "People/" prefix).
+name =["Jennifer Aniston"] # Exact person name (or list of names, e.g. ["Jennifer Aniston", "Matt LeBlanc"]) from the digiKam face tags (without the "People/" prefix).
 exclude = [] # Default: []. Skip photos that also show any of these persons, so the target person never appears together with them.
 
 [quality]
-max_images_per_same_quarter = 4 # Maximum number of accepted photos per calendar quarter. Not recommended: Set to "none" or comment out for unlimited. In "digikam_db" mode this also limits how many photos per quarter are read and checked at all.
+max_images_per_same_quarter = 2 # Maximum number of accepted photos per calendar quarter. Not recommended: Set to "none" or comment out for unlimited. In "digikam_db" mode this also limits how many photos per quarter are read and checked at all.
 min_face_size_px = 250 # Minimum face region size (width and height) in source pixels.
 max_upscale_factor = 2 # Maximum upscale factor from source inter-ocular distance to target size (prevents heavy pixelation).
 check_visibility = true # Check landmark plausibility and reject excessive head tilt or rotation.
-check_blur = false # Enable an extra face sharpness check using Laplacian variance (still unreliable for old scanned photos).
+check_blur = true # Enable an extra face sharpness check using Laplacian variance (still unreliable for old scanned photos).
+blur_check_after = "2005-01-01" # Optional YYYY-MM-DD cutoff date (e.g. "2005-01-01"). When set, check_blur only runs on photos taken on or after this date so old cameras and scans are kept.
 skip_similar_images = true # Skip near-identical photos taken within 24 hours based on capture date.
 pick_high_rated_images = true # In "digikam_db" mode: prefer digiKam star ratings 4/5 when sampling photos to check; fill the rest of the quarter quota randomly from unrated or low-rated (1-3 stars) photos.
+sampling_seed = "random" # Quarter sampling seed: "random" picks a fresh selection on every run; set an integer (e.g. 42) for reproducible runs.
 
 [video]
 width = 600 # Video width in pixels.
@@ -41,6 +43,7 @@ mode = "preserve" # Framing mode ("preserve" keeps the original photo, "face_cro
 background = "black" # Canvas fill behind the very first photo ("black" or "blurred" soft self-fill).
 stack_previous_photos = true # Keep already rendered photos on the canvas instead of clearing it per photo.
 background_dim = 0.9 # Brightness factor of the accumulated background photos in each frame (0.0 black, 1.0 undimmed).
+surround_saturation = 0.8 # Color saturation outside the detected face oval (1.0 disables the effect; e.g. 0.5 subtly desaturates the rest of the photo while keeping the face in normal color; 0.0 makes surroundings grayscale).
 photo_border_width = 20 # White frame outside each photo in output pixels (0 disables it).
 
 [alignment]

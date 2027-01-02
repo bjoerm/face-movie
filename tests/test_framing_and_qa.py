@@ -371,6 +371,95 @@ def test_skip_similar_images_within_24h(tmp_path: Path):
     assert len(res_off.accepted) == 4
 
 
+def test_orb_similarity_catches_rotation_crop_and_keeps_distinct():
+    import cv2
+
+    from face_movie.check_images.check_images import (
+        SIMILARITY_MIN_INLIERS,
+        are_images_similar,
+        compute_image_fingerprint,
+        compute_orb_features,
+        decode_upright_rgb,
+    )
+
+    sample_dir = Path(__file__).parent / "sample_images"
+    base_rgb, _, _, _, _ = decode_upright_rgb((sample_dir / "wiki_jennifer_aniston_2008.jpg").read_bytes())
+    base_fp = compute_image_fingerprint(base_rgb)
+    base_orb = compute_orb_features(base_rgb)
+    h, w = base_rgb.shape[:2]
+
+    # Rotated copies (5 deg, 10 deg) slip past 32x32 cosine but are caught by ORB+RANSAC.
+    for deg in (5, 10):
+        rot_m = cv2.getRotationMatrix2D((w / 2.0, h / 2.0), deg, 1.0)
+        rot_rgb = cv2.warpAffine(base_rgb, rot_m, (w, h), borderMode=cv2.BORDER_REFLECT_101)
+        is_dup, cos_sim, inliers, method = are_images_similar(
+            base_fp,
+            base_orb,
+            compute_image_fingerprint(rot_rgb),
+            compute_orb_features(rot_rgb),
+            similarity_threshold=0.95,
+        )
+        assert is_dup, f"rotation {deg} deg was missed (cos={cos_sim:.4f}, inliers={inliers})"
+        assert cos_sim < 0.95
+        assert method == "orb_inliers"
+        assert inliers >= SIMILARITY_MIN_INLIERS
+
+    # Cropped copies (8%, 15%) slip past 32x32 cosine but are caught by ORB+RANSAC.
+    for frac in (0.08, 0.15):
+        dy, dx = int(h * frac), int(w * frac)
+        crop_rgb = base_rgb[dy : h - dy, dx : w - dx]
+        is_dup, cos_sim, inliers, method = are_images_similar(
+            base_fp,
+            base_orb,
+            compute_image_fingerprint(crop_rgb),
+            compute_orb_features(crop_rgb),
+            similarity_threshold=0.95,
+        )
+        assert is_dup, f"crop {frac:.0%} was missed (cos={cos_sim:.4f}, inliers={inliers})"
+        assert cos_sim < 0.95
+        assert method == "orb_inliers"
+        assert inliers >= SIMILARITY_MIN_INLIERS
+
+    # Distinct photos must remain distinct.
+    rgb_a, _, _, _, _ = decode_upright_rgb((sample_dir / "wiki_jennifer_aniston_2011.jpg").read_bytes())
+    rgb_b, _, _, _, _ = decode_upright_rgb((sample_dir / "wiki_jennifer_aniston_2012.jpg").read_bytes())
+    is_dup, _, inliers, method = are_images_similar(
+        compute_image_fingerprint(rgb_a),
+        compute_orb_features(rgb_a),
+        compute_image_fingerprint(rgb_b),
+        compute_orb_features(rgb_b),
+        similarity_threshold=0.95,
+    )
+    assert not is_dup
+    assert inliers < SIMILARITY_MIN_INLIERS
+    assert method == ""
+
+
+def test_orb_similarity_handles_flat_and_tiny_images():
+    from face_movie.check_images.check_images import (
+        are_images_similar,
+        compute_image_fingerprint,
+        compute_orb_features,
+    )
+
+    flat = np.full((64, 64, 3), 240, dtype=np.uint8)
+    fp = compute_image_fingerprint(flat)
+    kp, des = compute_orb_features(flat)
+    assert kp.shape == (0, 2)
+    assert des is None
+
+    is_dup, cos_sim, inliers, method = are_images_similar(fp, (kp, des), fp, (kp, des), similarity_threshold=0.95)
+    assert is_dup
+    assert cos_sim == 1.0
+    assert inliers == 0
+    assert method == "fingerprint"
+
+    tiny = np.arange(8 * 8 * 3, dtype=np.uint8).reshape(8, 8, 3)
+    tiny_kp, tiny_des = compute_orb_features(tiny)
+    assert tiny_kp.ndim == 2 and tiny_kp.shape[1] == 2
+    assert tiny_des is None or tiny_des.shape[1] == 32
+
+
 def test_max_images_per_same_quarter_random_sampling(tmp_path: Path):
     from face_movie.check_images.check_images import apply_quarter_limit
 

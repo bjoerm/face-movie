@@ -20,6 +20,7 @@ from tqdm import tqdm
 
 from face_movie.check_images.check_images import decode_upright_rgb, resolve_cpu_workers
 from face_movie.generate_video.framing import (
+    apply_face_focus_desaturation,
     build_initial_canvas,
     expanded_photo_quad,
     render_debug_overlay,
@@ -48,6 +49,7 @@ class LayerJob:
     want_initial_canvas: bool = False
     debug_dir: Path | None = None
     image_bytes: bytes | None = None
+    face_oval: list[tuple[float, float]] | None = None
 
 
 @dataclass
@@ -72,6 +74,8 @@ def _prepare_layer(job: LayerJob, config: FaceMovieConfig, target_width: int, ta
         mode=config.framing.mode,
         focus_on_face=config.alignment.focus_on_face,
     )
+    if config.framing.surround_saturation < 1.0 and job.face_oval:
+        layer = apply_face_focus_desaturation(layer, job.face_oval, matrix, config.framing.surround_saturation)
     quad = expanded_photo_quad(matrix, rgb.shape[0], rgb.shape[1], config.framing.photo_border_width)
     initial_canvas = None
     if job.want_initial_canvas:
@@ -131,6 +135,7 @@ def prepare_photo_layers(
                     initial_canvas_for == "all" or (initial_canvas_for == "stacked_first" and idx == 0)
                 ),
                 debug_dir=debug_dir,
+                face_oval=img.face_oval,
             )
         )
 

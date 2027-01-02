@@ -1,6 +1,6 @@
 """Pydantic configuration and data models for face-movie."""
 
-from datetime import datetime
+from datetime import date, datetime
 from pathlib import Path
 from typing import Any, Literal
 
@@ -34,7 +34,7 @@ class PersonConfig(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    name: str = Field(description="Exact person name as stored in digiKam face tags.")
+    name: str | list[str] = Field(description="Exact person name (or list of names) as stored in digiKam face tags.")
     exclude: list[str] | None = Field(
         default=None,
         description="Names of persons that must not appear in the same photo as person.name. None or an empty list disables the check.",
@@ -42,11 +42,29 @@ class PersonConfig(BaseModel):
 
     @field_validator("name")
     @classmethod
-    def validate_name(cls, v: str) -> str:
-        cleaned = " ".join(v.split())
-        if not cleaned:
-            raise ValueError("person.name must not be empty.")
-        return cleaned
+    def validate_name(cls, v: str | list[str]) -> str | list[str]:
+        if isinstance(v, str):
+            cleaned = " ".join(v.split())
+            if not cleaned:
+                raise ValueError("person.name must not be empty.")
+            return cleaned
+        if not v:
+            raise ValueError("person.name list must not be empty.")
+        cleaned_list: list[str] = []
+        seen: set[str] = set()
+        for raw in v:
+            item = " ".join(raw.split())
+            if not item:
+                raise ValueError("person.name must not contain empty names.")
+            if item.casefold() in seen:
+                continue
+            seen.add(item.casefold())
+            cleaned_list.append(item)
+        return cleaned_list
+
+    def target_names(self) -> list[str]:
+        """Return target person names as a list whether name was configured as str or list[str]."""
+        return [self.name] if isinstance(self.name, str) else list(self.name)
 
     @field_validator("exclude")
     @classmethod
@@ -67,8 +85,11 @@ class PersonConfig(BaseModel):
 
     @model_validator(mode="after")
     def exclude_must_not_contain_name(self) -> "PersonConfig":
-        if self.exclude and any(item.casefold() == self.name.casefold() for item in self.exclude):
-            raise ValueError(f"person.exclude must not contain person.name ('{self.name}').")
+        if self.exclude:
+            target_fold = {n.casefold() for n in self.target_names()}
+            for item in self.exclude:
+                if item.casefold() in target_fold:
+                    raise ValueError(f"person.exclude must not contain person.name ('{item}').")
         return self
 
 
@@ -100,6 +121,12 @@ class FramingConfig(BaseModel):
     background: Literal["blurred", "black"] = Field(default="black", description="Canvas fill behind the first photo (also the fill for every photo when stack_previous_photos is false).")
     stack_previous_photos: bool = Field(default=True, description="Keep already rendered photos on the canvas instead of clearing it for each photo.")
     background_dim: float = Field(default=0.75, ge=0.0, le=1.0, description="Brightness factor applied to accumulated background photos in each rendered frame.")
+    surround_saturation: float = Field(
+        default=1.0,
+        ge=0.0,
+        le=1.0,
+        description="Color saturation kept outside the detected face oval (1.0 disables the effect; 0.0 turns surroundings grayscale while keeping the face in normal color).",
+    )
     photo_border_width: int = Field(default=10, ge=0, description="White frame drawn outside each photo, in output pixels (0 disables it).")
 
 
@@ -130,12 +157,41 @@ class QualityConfig(BaseModel):
     check_visibility: bool = Field(default=True, description="Enable landmark plausibility, occlusion, and head pose checks.")
     check_blur: bool = Field(default=False, description="Enable Laplacian blurriness check (disabled by default).")
     blur_threshold: float = Field(default=80.0, gt=0.0, description="Minimum Laplacian variance on face crop when check_blur is true.")
+    blur_check_after: date | None = Field(
+        default=None,
+        description="Optional YYYY-MM-DD start date for check_blur. Photos taken before this date skip the blur check so older cameras/scans are kept.",
+    )
     max_yaw_ratio: float = Field(default=0.45, gt=0.0, le=1.0, description="Maximum allowed horizontal nose-to-eye-center asymmetry ratio.")
     max_roll_deg: float = Field(default=35.0, gt=0.0, le=90.0, description="Maximum allowed head roll angle in degrees.")
     skip_similar_images: bool = Field(default=True, description="Skip near-duplicate images taken within 24 hours of an already accepted image.")
     similarity_threshold: float = Field(default=0.95, ge=0.0, le=1.0, description="Minimum normalized 32x32 grayscale correlation to treat two images within 24h as duplicates.")
     pick_high_rated_images: bool = Field(default=True, description="Prefer digiKam star ratings 4/5 when sampling the photos to check in 'digikam_db' mode; the rest of the quota is filled with random unrated/low-rated photos.")
+    sampling_seed: int | None = Field(
+        default=None,
+        description="Optional integer seed for reproducible quarter sampling. None/'random' uses fresh randomness on each run.",
+    )
     max_images_per_same_quarter: int | None = Field(default=100, ge=1, description="Maximum number of accepted images per capture quarter (calendar quarter of the year), or None for unlimited. In 'digikam_db' mode this also limits how many photos per quarter are read and checked at all.")
+
+    @field_validator("blur_check_after", mode="before")
+    @classmethod
+    def validate_blur_check_after(cls, v: Any) -> Any:
+        if v is None:
+            return None
+        if isinstance(v, str):
+            cleaned = v.strip()
+            if cleaned.lower() in {"none", "null", ""}:
+                return None
+            return date.fromisoformat(cleaned)
+        return v
+
+    @field_validator("sampling_seed", mode="before")
+    @classmethod
+    def validate_sampling_seed(cls, v: Any) -> int | None:
+        if v is None:
+            return None
+        if isinstance(v, str) and v.strip().lower() in {"random", "none", "null", ""}:
+            return None
+        return v
 
     @field_validator("max_images_per_same_quarter", mode="before")
     @classmethod
@@ -277,6 +333,7 @@ class ImageRefined(BaseModel):
     date_source: str = "filename_fallback"
     exif_orientation: int = 1
     landmarks: dict[str, tuple[float, float]] | None = None
+    face_oval: list[tuple[float, float]] | None = None
     qa_details: dict[str, Any] = Field(default_factory=dict)
 
     def load_bytes(self) -> bytes:
