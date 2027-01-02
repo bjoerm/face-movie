@@ -426,8 +426,14 @@ def test_quarter_sampler_offers_high_rated_first() -> None:
     batch = _QuarterSampler(images, cfg).next_batch()
     assert sorted(i.db_rating for i in batch) == [4, 5]
 
-    # The same seed twice means a rerun samples the same photos.
-    assert [i.path.name for i in _QuarterSampler(images, cfg).next_batch()] == [i.path.name for i in batch]
+    # A fixed sampling_seed means a rerun samples the same photos in the same order.
+    seeded_cfg = FaceMovieConfig(
+        person=PersonConfig(name=PERSON),
+        quality=QualityConfig(max_images_per_same_quarter=2, sampling_seed=42),
+    )
+    seeded_first = [i.path.name for i in _QuarterSampler(images, seeded_cfg).next_batch()]
+    seeded_second = [i.path.name for i in _QuarterSampler(images, seeded_cfg).next_batch()]
+    assert seeded_first == seeded_second
 
     cfg_off = cfg.model_copy(update={"quality": cfg.quality.model_copy(update={"pick_high_rated_images": False})})
     batch_off = _QuarterSampler(images, cfg_off).next_batch()
@@ -516,3 +522,144 @@ def test_quarter_sampling_inactive_in_folder_mode(tmp_path: Path) -> None:
     # Folder mode still caps afterwards: the photo 2 days later is no near-duplicate,
     # so it survives the QA stage and only the quarter limit drops it.
     assert result.summary.excluded_by_reason == {"similar_image": 1, "max_images_per_same_quarter_reached": 1}
+
+
+def test_quarter_sampler_refill_overfetches_in_pool_order() -> None:
+    """
+    next_batch(min_batch=...) pulls extra candidates round-robin across open quarters
+    while keeping each quarter's candidates contiguous and high-rated photos first.
+    """
+    from face_movie.check_images.check_images import _QuarterSampler
+
+    images = [
+        # Q1 2010: one 5-star and four unrated photos
+        ImageRaw(path=Path("q1_r5.jpg"), db_creation_date=datetime(2010, 1, 1), db_rating=5),
+        *[ImageRaw(path=Path(f"q1_u{i}.jpg"), db_creation_date=datetime(2010, 1, 2 + i), db_rating=0) for i in range(4)],
+        # Q2 2010: two unrated photos
+        ImageRaw(path=Path("q2_u0.jpg"), db_creation_date=datetime(2010, 4, 1), db_rating=0),
+        ImageRaw(path=Path("q2_u1.jpg"), db_creation_date=datetime(2010, 4, 2), db_rating=0),
+    ]
+    cfg = FaceMovieConfig(
+        person=PersonConfig(name=PERSON),
+        quality=QualityConfig(max_images_per_same_quarter=1, sampling_seed=7),
+    )
+    sampler = _QuarterSampler(images, cfg)
+
+    # Round 0 (min_batch=0): exact minimum (1 per quarter).
+    round0 = sampler.next_batch(min_batch=0)
+    assert len(round0) == 2
+    assert round0[0].path.name == "q1_r5.jpg"
+    assert round0[1].path.name.startswith("q2_")
+
+    # Simulate both quarters still open on refill with min_batch=4.
+    refill = sampler.next_batch(min_batch=4)
+    assert len(refill) == 4
+    q1_names = [i.path.name for i in refill if i.path.name.startswith("q1_")]
+    q2_names = [i.path.name for i in refill if i.path.name.startswith("q2_")]
+    assert len(q1_names) == 3
+    assert len(q2_names) == 1
+    # Q1 items stay contiguous ahead of Q2 items.
+    assert [i.path.name for i in refill] == q1_names + q2_names
+
+    # Asking for more than remains drains cleanly.
+    tail = sampler.next_batch(min_batch=10)
+    assert len(tail) == 1
+    assert tail[0].path.name.startswith("q1_")
+    assert sampler.next_batch(min_batch=10) == []
+
+
+def test_refill_skips_surplus_candidates_and_reuses_executor(tmp_path: Path, monkeypatch) -> None:
+    """
+    With multiple workers, refill rounds over-fetch to fill cores, reuse one
+    ProcessPoolExecutor across all rounds, and skip surplus results once a quarter is full.
+    """
+    from face_movie.check_images import check_images as ci
+
+    created: list[int] = []
+    shutdowns: list[int] = []
+    seen_batches: list[list[str]] = []
+
+    class _FakeExecutor:
+        def __init__(self, max_workers, initializer=None, initargs=()):  # noqa: ANN001, ARG002
+            created.append(max_workers)
+
+        def shutdown(self, cancel_futures=False):  # noqa: ANN001, ARG002
+            shutdowns.append(1)
+
+    def _fake_stage_checks(
+        images, config, target_norm, target_eye_px, landmark_detector, workers, show_progress, progress_desc="", executor=None  # noqa: ANN001, ARG001
+    ):
+        seen_batches.append([i.path.name for i in images])
+        results = []
+        for img in images:
+            if img.path.name == "dup_r5.jpg":
+                # Fails landmarks so round 0 leaves Q1 open and triggers refill 1.
+                results.append(
+                    {
+                        "status": "excluded",
+                        "person_matched": True,
+                        "reason_code": "landmarks_not_found",
+                        "reason_message": "no landmarks",
+                        "details": {},
+                    }
+                )
+            else:
+                results.append(
+                    {
+                        "status": "candidate",
+                        "person_matched": True,
+                        "image_resolution": (8, 8),
+                        "face_region": (0, 0, 8, 8),
+                        "face_resolution": (8, 8),
+                        "person_name": PERSON,
+                        "region_source": "digikam_db",
+                        "creation_date": img.db_creation_date,
+                        "date_source": "digikam_db",
+                        "exif_orientation": 1,
+                        "landmarks": {
+                            "left_eye": [2.0, 3.0],
+                            "right_eye": [6.0, 3.0],
+                            "nose_tip": [4.0, 5.0],
+                            "mouth_left": [3.0, 6.5],
+                            "mouth_right": [5.0, 6.5],
+                            "mouth_center": [4.0, 6.5],
+                        },
+                        "face_oval": None,
+                        "fingerprint": None,
+                        "upscale_factor": 1.0,
+                        "blur_score": None,
+                        "inter_ocular_px": 4.0,
+                        "roll_deg": 0.0,
+                        "yaw_ratio": 0.0,
+                    }
+                )
+        return results
+
+    monkeypatch.setattr(ci, "ProcessPoolExecutor", _FakeExecutor)
+    monkeypatch.setattr(ci, "ensure_landmark_model", lambda path: None)
+    monkeypatch.setattr(ci, "_run_stage_checks", _fake_stage_checks)
+
+    jpeg = _tiny_jpeg()
+    images = [
+        _raw(tmp_path, "dup_r5.jpg", jpeg, 1, 5),
+        _raw(tmp_path, "ok_r4.jpg", jpeg, 2, 4),
+        *[_raw(tmp_path, f"extra_{i}.jpg", jpeg, 3 + i, 0) for i in range(5)],
+    ]
+    cfg = _db_config(tmp_path, max_images_per_same_quarter=2, skip_similar_images=False).model_copy(
+        update={"performance": PerformanceConfig(cpu_workers=4)}
+    )
+    result = check_and_process_images(images, cfg, landmark_detector=None, show_progress=False)
+
+    assert len(seen_batches) == 2
+    assert set(seen_batches[0]) == {"dup_r5.jpg", "ok_r4.jpg"}
+    # Refill over-fetches up to workers=4 from the remaining unrated pool.
+    assert len(seen_batches[1]) == 4
+    # Only one pool was created across both rounds and cleanly shut down once.
+    assert created == [4]
+    assert shutdowns == [1]
+    # 4-star photo plus the first unrated refill photo win; surplus candidates are skipped.
+    assert [img.path.name for img in result.accepted] == ["ok_r4.jpg", seen_batches[1][0]]
+    assert result.summary.accepted == 2
+    assert result.summary.excluded_by_reason == {"landmarks_not_found": 1}
+    assert result.summary.checked == 6
+    assert result.summary.skipped_by_sampling == 1

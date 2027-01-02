@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
-import hashlib
 import io
 import logging
+import math
 import os
 import random
 from collections import Counter, defaultdict
@@ -112,6 +112,16 @@ def compute_image_fingerprint(rgb_image: np.ndarray, size: int = 32) -> np.ndarr
     return thumb
 
 
+# Geometry-tolerant near-duplicate detection (stage 2 after the 32x32 cosine fingerprint).
+_ORB_LONG_SIDE = 320
+_ORB_MAX_FEATURES = 500
+_ORB_LOWE_RATIO = 0.75
+_ORB_RANSAC_PX = 5.0
+_ORB_MIN_SCALE = 0.4
+_ORB_MAX_SCALE = 2.5
+SIMILARITY_MIN_INLIERS = 15
+
+
 def compute_fingerprint_similarity(fp_a: np.ndarray, fp_b: np.ndarray) -> float:
     """Cosine similarity in [-1, 1] between two image fingerprints."""
     norm_a = float(np.linalg.norm(fp_a))
@@ -121,6 +131,100 @@ def compute_fingerprint_similarity(fp_a: np.ndarray, fp_b: np.ndarray) -> float:
     if norm_a <= 1e-6 or norm_b <= 1e-6:
         return 0.0
     return float(np.dot(fp_a, fp_b))
+
+
+def compute_orb_features(
+    rgb_image: np.ndarray,
+    long_side: int = _ORB_LONG_SIDE,
+    nfeatures: int = _ORB_MAX_FEATURES,
+) -> tuple[np.ndarray, np.ndarray | None]:
+    """
+    Extract picklable ORB keypoints (N, 2) float32 and descriptors (N, 32) uint8.
+
+    The image is downscaled with aspect ratio preserved so cropped/re-scanned copies keep
+    their local features at the same scale, and CLAHE stabilizes low-contrast scans.
+    """
+    gray = cv2.cvtColor(rgb_image, cv2.COLOR_RGB2GRAY)
+    h, w = gray.shape
+    if h < 2 or w < 2:
+        return np.empty((0, 2), dtype=np.float32), None
+    scale = long_side / max(h, w)
+    if scale < 1.0:
+        small = cv2.resize(
+            gray,
+            (max(1, int(round(w * scale))), max(1, int(round(h * scale)))),
+            interpolation=cv2.INTER_AREA,
+        )
+    else:
+        small = gray
+    clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
+    enhanced = clahe.apply(small)
+    orb = cv2.ORB_create(nfeatures=nfeatures)
+    keypoints, descriptors = orb.detectAndCompute(enhanced, None)
+    if not keypoints or descriptors is None:
+        return np.empty((0, 2), dtype=np.float32), None
+    pts = np.asarray([kp.pt for kp in keypoints], dtype=np.float32)
+    return pts, descriptors
+
+
+def compute_geometric_inliers(
+    kp_a: np.ndarray,
+    des_a: np.ndarray | None,
+    kp_b: np.ndarray,
+    des_b: np.ndarray | None,
+    *,
+    ratio_thresh: float = _ORB_LOWE_RATIO,
+    ransac_px: float = _ORB_RANSAC_PX,
+) -> int:
+    """
+    Count geometrically consistent ORB matches between two images via RANSAC similarity fit.
+
+    Returns 0 when either image has too few descriptors, matches fail Lowe's ratio test,
+    or the estimated affine scale is degenerate.
+    """
+    if des_a is None or des_b is None or len(des_a) < 2 or len(des_b) < 2:
+        return 0
+    if len(kp_a) == 0 or len(kp_b) == 0:
+        return 0
+    matcher = cv2.BFMatcher(cv2.NORM_HAMMING)
+    raw_matches = matcher.knnMatch(des_a, des_b, k=2)
+    good = [m for pair in raw_matches if len(pair) == 2 for m, n in [pair] if m.distance < ratio_thresh * n.distance]
+    if len(good) < 4:
+        return 0
+    src = kp_a[[m.queryIdx for m in good]].reshape(-1, 1, 2)
+    dst = kp_b[[m.trainIdx for m in good]].reshape(-1, 1, 2)
+    matrix, mask = cv2.estimateAffinePartial2D(src, dst, method=cv2.RANSAC, ransacReprojThreshold=ransac_px)
+    if matrix is None or mask is None:
+        return 0
+    scale = math.hypot(float(matrix[0, 0]), float(matrix[1, 0]))
+    if not (_ORB_MIN_SCALE <= scale <= _ORB_MAX_SCALE):
+        return 0
+    return int(mask.sum())
+
+
+def are_images_similar(
+    fp_a: np.ndarray,
+    orb_a: tuple[np.ndarray, np.ndarray | None],
+    fp_b: np.ndarray,
+    orb_b: tuple[np.ndarray, np.ndarray | None],
+    *,
+    similarity_threshold: float,
+    min_inliers: int = SIMILARITY_MIN_INLIERS,
+) -> tuple[bool, float, int, str]:
+    """
+    Decide whether two images are near-duplicates using a fast two-stage check:
+    1. Normalized 32x32 grayscale cosine similarity (catches exact/color/flat matches fast).
+    2. ORB + RANSAC similarity inliers (catches crops, tilts, scan shifts, and burst shots).
+
+    Returns (is_similar, cosine_similarity, orb_inliers, match_method).
+    """
+    cos_sim = compute_fingerprint_similarity(fp_a, fp_b)
+    if cos_sim >= similarity_threshold:
+        return True, cos_sim, 0, "fingerprint"
+    inliers = compute_geometric_inliers(orb_a[0], orb_a[1], orb_b[0], orb_b[1])
+    if inliers >= min_inliers:
+        return True, cos_sim, inliers, "orb_inliers"
+    return False, cos_sim, inliers, ""
 
 
 def resolve_cpu_workers(config: FaceMovieConfig) -> int:
@@ -261,7 +365,10 @@ def _check_single_image(
             )
 
     # 8. QA: Optional blurriness check (only measured when it is actually used)
-    blur_score = compute_face_blur_score(rgb, pixel_box) if q.check_blur else None
+    should_check_blur = q.check_blur and (
+        q.blur_check_after is None or creation_date.date() >= q.blur_check_after
+    )
+    blur_score = compute_face_blur_score(rgb, pixel_box) if should_check_blur else None
     if blur_score is not None and blur_score < q.blur_threshold:
         return excluded(
             "blur_failed",
@@ -281,8 +388,10 @@ def _check_single_image(
         "date_source": date_source,
         "exif_orientation": orientation,
         "landmarks": lm_res.as_dict(),
+        "face_oval": list(lm_res.face_oval) if lm_res.face_oval else None,
         # Only needed by the order-dependent near-duplicate filter in the parent process.
         "fingerprint": compute_image_fingerprint(rgb) if q.skip_similar_images else None,
+        "orb_features": compute_orb_features(rgb) if q.skip_similar_images else None,
         "upscale_factor": upscale_factor,
         "blur_score": blur_score,
         "inter_ocular_px": lm_res.inter_ocular_px,
@@ -345,12 +454,14 @@ def _run_stage_checks(
     workers: int,
     show_progress: bool,
     progress_desc: str = "Checking images",
+    executor: ProcessPoolExecutor | None = None,
 ) -> List[dict[str, Any]]:
     """
     Run the order-independent per-image stage for every image, in parallel when possible.
 
     A caller-injected detector (used by the tests) cannot be pickled to worker processes,
-    so that case stays in-process. Results are returned in input order.
+    so that case stays in-process. When 'executor' is provided it is reused across rounds
+    and its lifecycle stays with the caller. Results are returned in input order.
     """
     workers = min(workers, max(1, len(images)))
     if landmark_detector is not None or workers <= 1:
@@ -368,13 +479,15 @@ def _run_stage_checks(
                 detector.close()
         return stages
 
-    ensure_landmark_model(config.alignment.landmark_model_path)
+    owns_executor = executor is None
+    if owns_executor:
+        ensure_landmark_model(config.alignment.landmark_model_path)
+        executor = ProcessPoolExecutor(
+            max_workers=workers,
+            initializer=_init_check_worker,
+            initargs=(str(config.alignment.landmark_model_path),),
+        )
     stages = [{} for _ in images]
-    executor = ProcessPoolExecutor(
-        max_workers=workers,
-        initializer=_init_check_worker,
-        initargs=(str(config.alignment.landmark_model_path),),
-    )
     try:
         futures = {
             executor.submit(
@@ -398,10 +511,13 @@ def _run_stage_checks(
                 bar.update(1)
         return stages
     except BrokenProcessPool as exc:
+        if not owns_executor:
+            raise
         logger.warning("Parallel image checking failed (%s); falling back to a single process.", exc)
         return _run_stage_checks(images, config, target_norm, target_eye_px, None, 1, show_progress, progress_desc)
     finally:
-        executor.shutdown(cancel_futures=True)
+        if owns_executor:
+            executor.shutdown(cancel_futures=True)
 
 
 def _quarter_key(dt: datetime | None) -> tuple[int, int] | None:
@@ -419,8 +535,8 @@ class _QuarterSampler:
     can be settled before a single file is read. Every round takes from each quarter that
     is still below the cap, never more than it still needs and never more than its pool
     holds left. High digiKam star ratings (4/5) are offered first when
-    'pick_high_rated_images' is on; the pools are shuffled with a fixed seed, so a rerun
-    on the same library samples the same photos.
+    'pick_high_rated_images' is on; the pools are shuffled using 'quality.sampling_seed'
+    (fresh randomness by default when None, or reproducible when set to an integer).
     """
 
     def __init__(self, images: List[ImageRaw], config: FaceMovieConfig) -> None:
@@ -433,7 +549,7 @@ class _QuarterSampler:
             if key is not None:
                 self.pools[key].append(img)
 
-        rng = random.Random(_sampling_seed(images, config))
+        rng = random.Random(config.quality.sampling_seed)
         for key in sorted(self.pools):
             pool = self.pools[key]
             if config.quality.pick_high_rated_images:
@@ -448,29 +564,62 @@ class _QuarterSampler:
         self.taken: dict[tuple[int, int], int] = {key: 0 for key in self.pools}
         self.kept: dict[tuple[int, int], int] = {key: 0 for key in self.pools}
 
-    def next_batch(self) -> List[ImageRaw]:
-        """Photos still missing from the quarters that are open, or empty when all are settled."""
-        batch: List[ImageRaw] = []
+    def next_batch(self, min_batch: int = 0) -> List[ImageRaw]:
+        """
+        Photos still missing from the quarters that are open, or empty when all are settled.
+
+        When 'min_batch' exceeds the exact missing count (used for refill rounds), extra
+        candidates are distributed round-robin across open quarters with remaining pool
+        items so worker processes stay busy instead of running many tiny rounds.
+        Each quarter's candidates are emitted contiguously in pool order so high-rated
+        photos stay ahead of lower-rated ones.
+        """
+        open_keys: List[tuple[int, int]] = []
+        take_by_key: dict[tuple[int, int], int] = {}
+        avail_by_key: dict[tuple[int, int], int] = {}
+        total_take = 0
         for key in sorted(self.pools):
-            pool = self.pools[key]
-            take = min(self.limit - self.kept[key], len(pool) - self.taken[key])
-            if take <= 0:
+            missing = self.limit - self.kept[key]
+            available = len(self.pools[key]) - self.taken[key]
+            if missing <= 0 or available <= 0:
                 continue
-            batch.extend(pool[self.taken[key] : self.taken[key] + take])
-            self.taken[key] += take
+            take = min(missing, available)
+            open_keys.append(key)
+            take_by_key[key] = take
+            avail_by_key[key] = available
+            total_take += take
+
+        while total_take < min_batch:
+            progressed = False
+            for key in open_keys:
+                if take_by_key[key] < avail_by_key[key]:
+                    take_by_key[key] += 1
+                    total_take += 1
+                    progressed = True
+                    if total_take >= min_batch:
+                        break
+            if not progressed:
+                break
+
+        batch: List[ImageRaw] = []
+        for key in open_keys:
+            pool = self.pools[key]
+            take = take_by_key[key]
+            start = self.taken[key]
+            batch.extend(pool[start : start + take])
+            self.taken[key] = start + take
         return batch
+
+    def is_full(self, img_raw: ImageRaw) -> bool:
+        """Return True when the photo's quarter has already reached the cap."""
+        key = _quarter_key(img_raw.db_creation_date)
+        return key is not None and self.kept[key] >= self.limit
 
     def register(self, img_raw: ImageRaw) -> None:
         """Count one photo as kept in the quarter it was sampled from."""
         key = _quarter_key(img_raw.db_creation_date)
         if key is not None:
             self.kept[key] += 1
-
-
-def _sampling_seed(images: List[ImageRaw], config: FaceMovieConfig) -> int:
-    """Stable seed for the sampling shuffles, so serial and parallel runs pick the same photos."""
-    material = "\n".join([config.person.name, str(config.quality.pick_high_rated_images)] + sorted(str(i.path).lower() for i in images))
-    return int.from_bytes(hashlib.sha256(material.encode("utf-8")).digest()[:8], "big")
 
 
 def _sampling_active(images: List[ImageRaw], config: FaceMovieConfig) -> bool:
@@ -514,106 +663,172 @@ def check_and_process_images(
 
     accepted: List[ImageRefined] = []
     excluded: List[ExcludedImage] = []
-    accepted_fingerprints: List[tuple[datetime, np.ndarray, Path]] = []
+    accepted_fingerprints: List[tuple[datetime, np.ndarray, tuple[np.ndarray, np.ndarray | None], Path]] = []
     person_matched = 0
     missing_date_count = 0
     checked = 0
 
     round_idx = 0
-    while True:
-        if sampler is None:
-            batch = images if round_idx == 0 else []
-        elif round_idx == 0:
-            # Photos without a database date cannot be put into a quarter, so they are always checked.
-            batch = [i for i in images if i.db_creation_date is None] + sampler.next_batch()
-        else:
-            batch = sampler.next_batch()
-        if not batch:
-            break
+    executor: ProcessPoolExecutor | None = None
+    try:
+        while True:
+            if sampler is None:
+                batch = images if round_idx == 0 else []
+            elif round_idx == 0:
+                # Photos without a database date cannot be put into a quarter, so they are always checked.
+                batch = [i for i in images if i.db_creation_date is None] + sampler.next_batch()
+            else:
+                # Over-fetch in refill rounds so all worker processes stay busy instead of
+                # running dozens of tiny rounds for one or two missing images.
+                batch = sampler.next_batch(min_batch=workers if workers > 1 else 0)
+            if not batch:
+                break
 
-        round_desc = "Checking images" if round_idx == 0 else f"Checking images (refill {round_idx})"
-        stages = _run_stage_checks(batch, config, target_norm, target_eye_px, landmark_detector, workers, show_progress, round_desc)
-        checked += len(batch)
-        round_idx += 1
-
-        for img_raw, stage in zip(batch, stages):
-            if stage["person_matched"]:
-                person_matched += 1
-
-            if stage["status"] == "excluded":
-                if stage["reason_code"] == "missing_timestamp_data":
-                    missing_date_count += 1
-                excluded.append(
-                    ExcludedImage(
-                        path=img_raw.path,
-                        reason_code=stage["reason_code"],
-                        reason_message=stage["reason_message"],
-                        details=stage["details"],
-                    )
+            round_desc = "Checking images" if round_idx == 0 else f"Checking images (refill {round_idx})"
+            if landmark_detector is None and workers > 1 and executor is None and len(batch) > 1:
+                ensure_landmark_model(config.alignment.landmark_model_path)
+                pool_size = workers if sampler is not None else min(workers, len(batch))
+                executor = ProcessPoolExecutor(
+                    max_workers=pool_size,
+                    initializer=_init_check_worker,
+                    initargs=(str(config.alignment.landmark_model_path),),
                 )
-                continue
 
-            creation_date: datetime = stage["creation_date"]
+            try:
+                stages = _run_stage_checks(
+                    batch,
+                    config,
+                    target_norm,
+                    target_eye_px,
+                    landmark_detector,
+                    workers,
+                    show_progress,
+                    round_desc,
+                    executor=executor,
+                )
+            except BrokenProcessPool as exc:
+                logger.warning("Parallel image checking failed (%s); falling back to a single process.", exc)
+                if executor is not None:
+                    executor.shutdown(cancel_futures=True)
+                    executor = None
+                workers = 1
+                stages = _run_stage_checks(
+                    batch,
+                    config,
+                    target_norm,
+                    target_eye_px,
+                    None,
+                    1,
+                    show_progress,
+                    round_desc,
+                )
+            checked += len(batch)
+            round_idx += 1
 
-            # QA: Skip near-duplicate images within 24 hours of an already accepted capture timestamp
-            if config.quality.skip_similar_images:
-                fp = stage["fingerprint"]
-                duplicate_match: tuple[Path, float, float] | None = None
-                for acc_dt, acc_fp, acc_path in accepted_fingerprints:
-                    dt_diff_sec = abs((creation_date - acc_dt).total_seconds())
-                    if dt_diff_sec <= 86400.0:
-                        sim = compute_fingerprint_similarity(fp, acc_fp)
-                        if sim >= config.quality.similarity_threshold:
-                            duplicate_match = (acc_path, sim, dt_diff_sec)
-                            break
+            for img_raw, stage in zip(batch, stages):
+                # Over-fetched refill candidates are processed in pool order; once a quarter
+                # hits its cap, skip the remaining surplus results so high-rated priority holds.
+                if sampler is not None and sampler.is_full(img_raw):
+                    continue
 
-                if duplicate_match is not None:
-                    dup_path, sim, dt_diff_sec = duplicate_match
+                if stage["person_matched"]:
+                    person_matched += 1
+
+                if stage["status"] == "excluded":
+                    if stage["reason_code"] == "missing_timestamp_data":
+                        missing_date_count += 1
                     excluded.append(
                         ExcludedImage(
                             path=img_raw.path,
-                            reason_code="similar_image",
-                            reason_message=(
-                                f"Image is too similar ({sim:.3f}) to '{dup_path.name}' "
-                                f"taken {dt_diff_sec / 3600.0:.1f}h apart."
-                            ),
-                            details={
-                                "similar_to": str(dup_path),
-                                "similarity": round(sim, 4),
-                                "time_diff_hours": round(dt_diff_sec / 3600.0, 2),
-                            },
+                            reason_code=stage["reason_code"],
+                            reason_message=stage["reason_message"],
+                            details=stage["details"],
                         )
                     )
                     continue
 
-                accepted_fingerprints.append((creation_date, fp, img_raw.path))
+                creation_date: datetime = stage["creation_date"]
 
-            # Candidates stay byte-free: the near-duplicate filter and the per-quarter limit only
-            # need the path and the metadata, so the files those filters throw away are never
-            # read a second time.
-            accepted.append(
-                ImageRefined(
-                    path=img_raw.path,
-                    image_resolution=stage["image_resolution"],
-                    face_region=stage["face_region"],
-                    face_resolution=stage["face_resolution"],
-                    person_name=stage["person_name"],
-                    region_source=stage["region_source"],
-                    creation_date=creation_date,
-                    date_source=stage["date_source"],
-                    exif_orientation=stage["exif_orientation"],
-                    landmarks=stage["landmarks"],
-                    qa_details={
-                        "upscale_factor": round(stage["upscale_factor"], 3),
-                        "inter_ocular_px": round(stage["inter_ocular_px"], 1),
-                        "roll_deg": round(stage["roll_deg"], 1),
-                        "yaw_ratio": round(stage["yaw_ratio"], 3),
-                        "blur_score": round(stage["blur_score"], 2) if stage["blur_score"] is not None else None,
-                    },
+                # QA: Skip near-duplicate images within 24 hours of an already accepted capture timestamp
+                if config.quality.skip_similar_images:
+                    fp = stage["fingerprint"]
+                    empty_orb: tuple[np.ndarray, np.ndarray | None] = (np.empty((0, 2), dtype=np.float32), None)
+                    orb_features = stage.get("orb_features") or empty_orb
+                    duplicate_match: tuple[Path, float, int, str, float] | None = None
+                    for acc_dt, acc_fp, acc_orb, acc_path in accepted_fingerprints:
+                        dt_diff_sec = abs((creation_date - acc_dt).total_seconds())
+                        if dt_diff_sec <= 86400.0:
+                            is_dup, sim, inliers, match_method = are_images_similar(
+                                fp,
+                                orb_features,
+                                acc_fp,
+                                acc_orb,
+                                similarity_threshold=config.quality.similarity_threshold,
+                            )
+                            if is_dup:
+                                duplicate_match = (acc_path, sim, inliers, match_method, dt_diff_sec)
+                                break
+
+                    if duplicate_match is not None:
+                        dup_path, sim, inliers, match_method, dt_diff_sec = duplicate_match
+                        if match_method == "orb_inliers":
+                            reason_msg = (
+                                f"Image is too similar ({inliers} geometric inliers, cos={sim:.3f}) "
+                                f"to '{dup_path.name}' taken {dt_diff_sec / 3600.0:.1f}h apart."
+                            )
+                        else:
+                            reason_msg = (
+                                f"Image is too similar ({sim:.3f}) to '{dup_path.name}' "
+                                f"taken {dt_diff_sec / 3600.0:.1f}h apart."
+                            )
+                        excluded.append(
+                            ExcludedImage(
+                                path=img_raw.path,
+                                reason_code="similar_image",
+                                reason_message=reason_msg,
+                                details={
+                                    "similar_to": str(dup_path),
+                                    "similarity": round(sim, 4),
+                                    "orb_inliers": inliers,
+                                    "match_method": match_method,
+                                    "time_diff_hours": round(dt_diff_sec / 3600.0, 2),
+                                },
+                            )
+                        )
+                        continue
+
+                    accepted_fingerprints.append((creation_date, fp, orb_features, img_raw.path))
+
+                # Candidates stay byte-free: the near-duplicate filter and the per-quarter limit only
+                # need the path and the metadata, so the files those filters throw away are never
+                # read a second time.
+                accepted.append(
+                    ImageRefined(
+                        path=img_raw.path,
+                        image_resolution=stage["image_resolution"],
+                        face_region=stage["face_region"],
+                        face_resolution=stage["face_resolution"],
+                        person_name=stage["person_name"],
+                        region_source=stage["region_source"],
+                        creation_date=creation_date,
+                        date_source=stage["date_source"],
+                        exif_orientation=stage["exif_orientation"],
+                        landmarks=stage["landmarks"],
+                        face_oval=stage.get("face_oval"),
+                        qa_details={
+                            "upscale_factor": round(stage["upscale_factor"], 3),
+                            "inter_ocular_px": round(stage["inter_ocular_px"], 1),
+                            "roll_deg": round(stage["roll_deg"], 1),
+                            "yaw_ratio": round(stage["yaw_ratio"], 3),
+                            "blur_score": round(stage["blur_score"], 2) if stage["blur_score"] is not None else None,
+                        },
+                    )
                 )
-            )
-            if sampler is not None:
-                sampler.register(img_raw)
+                if sampler is not None:
+                    sampler.register(img_raw)
+    finally:
+        if executor is not None:
+            executor.shutdown(cancel_futures=True)
 
     if config.quality.max_images_per_same_quarter is not None:
         accepted, quarter_excluded = apply_quarter_limit(

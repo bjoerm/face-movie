@@ -105,6 +105,53 @@ def _build_blurred_background(image_rgb: np.ndarray, target_width: int, target_h
     return np.clip(blurred.astype(np.float32) * 0.85, 0, 255).astype(np.uint8)
 
 
+def apply_face_focus_desaturation(
+    layer_rgb: np.ndarray,
+    face_oval: list[tuple[float, float]] | tuple[tuple[float, float], ...],
+    matrix: np.ndarray,
+    surround_saturation: float,
+) -> np.ndarray:
+    """
+    Keep the head region around the detected face oval in normal color while reducing
+    saturation on the rest of the photo.
+
+    The polygon is warped through the same 2x3 similarity matrix as the layer so the mask
+    follows rotation and scaling exactly. Because MediaPipe's face oval stops at the
+    forehead, it is expanded asymmetrically (more upward for hair/hats, slightly outward
+    for ears/side hair) and blurred generously for a soft, natural vignette.
+    """
+    if surround_saturation >= 1.0 or len(face_oval) < 3:
+        return layer_rgb
+
+    pts = np.asarray(face_oval, dtype=np.float64)
+    homogeneous = np.hstack([pts, np.ones((len(pts), 1), dtype=np.float64)])
+    canvas_pts = homogeneous @ matrix.astype(np.float64).T
+
+    # Expand asymmetrically around the oval center so hair and hats above the forehead
+    # are included without pushing too far down onto the torso.
+    cx = float(canvas_pts[:, 0].mean())
+    cy = float(canvas_pts[:, 1].mean())
+    dx = canvas_pts[:, 0] - cx
+    dy = canvas_pts[:, 1] - cy
+    expanded_x = cx + dx * 1.32
+    expanded_y = np.where(dy < 0.0, cy + dy * 1.65, cy + dy * 1.12)
+    head_pts = np.column_stack([expanded_x, expanded_y]).round().astype(np.int32)
+
+    h, w = layer_rgb.shape[:2]
+    face_mask = np.zeros((h, w), dtype=np.float32)
+    cv2.fillPoly(face_mask, [head_pts], 1.0)
+
+    face_width = float(canvas_pts[:, 0].max() - canvas_pts[:, 0].min())
+    kernel = max(25, int(round(face_width * 0.45)) | 1)
+    face_mask = cv2.GaussianBlur(face_mask, (kernel, kernel), 0)
+
+    rgb_f = layer_rgb.astype(np.float32)
+    gray = cv2.cvtColor(layer_rgb, cv2.COLOR_RGB2GRAY).astype(np.float32)[:, :, None]
+    desaturated = gray + (rgb_f - gray) * float(surround_saturation)
+    blended = rgb_f * face_mask[:, :, None] + desaturated * (1.0 - face_mask[:, :, None])
+    return np.clip(blended, 0, 255).astype(np.uint8)
+
+
 def render_photo_layer(
     image_rgb: np.ndarray,
     landmarks: dict[str, tuple[float, float]],

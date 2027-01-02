@@ -90,6 +90,18 @@ def build_video_filename(
     return f"{' - '.join(parts)} ({seconds}sec, {count}pics) - Face Movie.mp4"
 
 
+def resolve_unique_output_path(path: Path) -> Path:
+    """Return 'path' if unused, otherwise append '-1', '-2', ... before the suffix."""
+    if not path.exists():
+        return path
+    counter = 1
+    while True:
+        candidate = path.with_name(f"{path.stem}-{counter}{path.suffix}")
+        if not candidate.exists():
+            return candidate
+        counter += 1
+
+
 def _black_canvas(target_width: int, target_height: int) -> np.ndarray:
     """Empty canvas used when the framing config asks for a black background."""
     return np.zeros((target_height, target_width, 3), dtype=np.uint8)
@@ -196,9 +208,13 @@ def create_face_movie(
         timeline_positions = timeline.positions()
 
     # The duration is only known here, which is where the derived file name is built.
-    target_output = output_path or (
-        config.paths.output_dir / build_video_filename(config.person.name, total_duration, len(aligned_frames))
-    )
+    if output_path is not None:
+        target_output = output_path
+    else:
+        person_label = config.person.name if isinstance(config.person.name, str) else config.person.target_names()[0]
+        target_output = resolve_unique_output_path(
+            config.paths.output_dir / build_video_filename(person_label, total_duration, len(aligned_frames))
+        )
 
     # The timeline burns a marker into a frame, which is expensive, so the frame that a photo is displayed
     # with is burned once and reused for every hold frame. Only the crossfade frames blend two raw aligned

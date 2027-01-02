@@ -13,7 +13,7 @@ from typing import Any
 from pydantic import ValidationError
 
 from face_movie.check_images.check_images import CheckResult, check_and_process_images, resolve_cpu_workers
-from face_movie.generate_video.generate_video import build_video_filename, compute_total_video_duration, create_face_movie, sort_images_chronologically
+from face_movie.generate_video.generate_video import build_video_filename, compute_total_video_duration, create_face_movie, resolve_unique_output_path, sort_images_chronologically
 from face_movie.pydantic_models.pydantic_models import FaceMovieConfig
 from face_movie.read_images.digikam_db import read_images_from_digikam_db
 from face_movie.read_images.digikam_schema import DigiKamDatabaseError, validate_digikam_database
@@ -177,9 +177,119 @@ def build_arg_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _run_for_person(
+    config: FaceMovieConfig,
+    person_name: str,
+    args: argparse.Namespace,
+    *,
+    db_copy: Path | None = None,
+    startup_seconds: float = 0.0,
+) -> int:
+    run_t0 = time.perf_counter()
+    perf_steps: list[tuple[str, float]] = [("Start up", startup_seconds)]
+    run_config = config.model_copy(update={"person": config.person.model_copy(update={"name": person_name})})
+
+    print(f"Target person : {person_name}")
+    if run_config.person.exclude:
+        print(f"Excludes      : {', '.join(run_config.person.exclude)}")
+    if run_config.paths.input_source == "digikam_db":
+        print(f"Image source  : digiKam DB {run_config.paths.digikam_db_path}")
+    else:
+        print(f"Input folder  : {run_config.paths.input_dir} (recursive={run_config.paths.recursive})")
+    print(f"CPU workers   : {resolve_cpu_workers(run_config)}")
+
+    read_t0 = time.perf_counter()
+    dropped_by_exclude: list[tuple[Path, list[str]]] = []
+    try:
+        if run_config.paths.input_source == "digikam_db":
+            assert db_copy is not None
+            images_raw = read_images_from_digikam_db(
+                db_copy,
+                person_name,
+                excluded_names=run_config.person.exclude,
+                album_root_override=run_config.paths.digikam_album_root,
+            )
+        else:
+            images_raw = read_images_from_folder(run_config.paths.input_dir, recursive=run_config.paths.recursive)
+            if run_config.person.exclude:
+                # The checking stage owns the face-tag logic, so folder mode needs its own
+                # metadata-only pass here. Photo bytes are never kept on the records.
+                images_raw, dropped_by_exclude = filter_excluded_persons(
+                    images_raw,
+                    run_config.person.exclude,
+                    read_embedded_xmp=run_config.metadata.read_embedded_xmp,
+                    read_xmp_sidecars=run_config.metadata.read_xmp_sidecars,
+                )
+                if dropped_by_exclude:
+                    print(f"Excluded      : {len(dropped_by_exclude)} photos also showing an excluded person")
+                    if args.dry_run:
+                        for path, names in dropped_by_exclude:
+                            print(f"  - {path} | {', '.join(names)}")
+    except (FileNotFoundError, NotADirectoryError) as exc:
+        print(f"Input error: {exc}", file=sys.stderr)
+        return 1
+    except (DigiKamDatabaseError, RuntimeError) as exc:
+        print(f"Database error: {exc}", file=sys.stderr)
+        return 1
+    perf_steps.append(("Reading images", time.perf_counter() - read_t0))
+
+    check_t0 = time.perf_counter()
+    try:
+        result = check_and_process_images(images_raw, run_config)
+    except FileNotFoundError as exc:
+        print(f"Model error: {exc}", file=sys.stderr)
+        return 1
+    perf_steps.append(("Checking images", time.perf_counter() - check_t0))
+
+    print_summary(result, dry_run=args.dry_run)
+
+    if run_config.metadata.save_report:
+        report_file = write_report(result, run_config, dropped_by_exclude)
+        print(f"Report saved to: {report_file}")
+
+    if args.dry_run:
+        print_performance_summary(perf_steps, startup_seconds + (time.perf_counter() - run_t0))
+        return 0
+
+    if not result.accepted:
+        print("No accepted images remaining after filtering/QA; skipping video rendering.")
+        print_performance_summary(perf_steps, startup_seconds + (time.perf_counter() - run_t0))
+        return 0
+
+    expected_duration = compute_total_video_duration(
+        len(result.accepted),
+        run_config.video.seconds_per_photo,
+        run_config.video.transition,
+        run_config.video.transition_seconds,
+    )
+    # Build the name once here so the printed path and the written file can never differ.
+    out_path = resolve_unique_output_path(
+        run_config.paths.output_dir / build_video_filename(person_name, expected_duration, len(result.accepted))
+    )
+    print(f"\nRendering {len(result.accepted)} images -> {out_path} ({expected_duration:.2f}s @ {run_config.video.fps} fps)...")
+    render_timings: dict[str, float] = {}
+    render_t0 = time.perf_counter()
+    try:
+        out_path = create_face_movie(result.accepted, run_config, output_path=out_path, timings=render_timings)
+    except RuntimeError as exc:
+        print(f"Video error: {exc}", file=sys.stderr)
+        return 1
+
+    if render_timings:
+        preprocess_s = render_timings.get("layers", 0.0) + render_timings.get("canvas", 0.0)
+        encode_s = render_timings.get("encode", 0.0)
+        perf_steps.append(("Pre-processing of the images", preprocess_s))
+        perf_steps.append(("Rendering face movie", encode_s))
+    else:
+        perf_steps.append(("Rendering face movie", time.perf_counter() - render_t0))
+
+    print(f"Video saved to: {out_path}")
+    print_performance_summary(perf_steps, startup_seconds + (time.perf_counter() - run_t0))
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     run_t0 = time.perf_counter()
-    perf_steps: list[tuple[str, float]] = []
 
     parser = build_arg_parser()
     args = parser.parse_args(argv)
@@ -192,6 +302,8 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.person is not None:
         config.person.name = " ".join(args.person.split())
+    target_names = config.person.target_names()
+
     if args.exclude_person is not None:
         cleaned_exclude: list[str] = []
         seen_exclude: set[str] = set()
@@ -204,7 +316,8 @@ def main(argv: list[str] | None = None) -> int:
                 continue
             seen_exclude.add(item.casefold())
             cleaned_exclude.append(item)
-        if any(item.casefold() == config.person.name.casefold() for item in cleaned_exclude):
+        target_fold = {name.casefold() for name in target_names}
+        if any(item.casefold() in target_fold for item in cleaned_exclude):
             print("Configuration error: --exclude-person must not name the target person.", file=sys.stderr)
             return 1
         config.person.exclude = cleaned_exclude or None
@@ -228,109 +341,49 @@ def main(argv: list[str] | None = None) -> int:
     if args.digikam_db is not None:
         config.paths.digikam_db_path = args.digikam_db
 
-    print(f"Target person : {config.person.name}")
-    if config.person.exclude:
-        print(f"Excludes      : {', '.join(config.person.exclude)}")
-    if config.paths.input_source == "digikam_db":
-        if config.paths.digikam_db_path is None:
-            print(
-                'Configuration error: paths.input_source = "digikam_db" needs paths.digikam_db_path (or --digikam-db) pointing at the digiKam SQLite database.',
-                file=sys.stderr,
-            )
-            return 1
-        print(f"Image source  : digiKam DB {config.paths.digikam_db_path}")
-    else:
-        print(f"Input folder  : {config.paths.input_dir} (recursive={config.paths.recursive})")
-    print(f"CPU workers   : {resolve_cpu_workers(config)}")
-    perf_steps.append(("Start up", time.perf_counter() - run_t0))
+    if config.paths.input_source == "digikam_db" and config.paths.digikam_db_path is None:
+        print(
+            'Configuration error: paths.input_source = "digikam_db" needs paths.digikam_db_path (or --digikam-db) pointing at the digiKam SQLite database.',
+            file=sys.stderr,
+        )
+        return 1
 
-    read_t0 = time.perf_counter()
-    dropped_by_exclude: list[tuple[Path, list[str]]] = []
-    try:
-        if config.paths.input_source == "digikam_db":
+    startup_seconds = time.perf_counter() - run_t0
+
+    if config.paths.input_source == "digikam_db":
+        try:
+            assert config.paths.digikam_db_path is not None
             validate_digikam_database(config.paths.digikam_db_path)
             temp_db_dir = default_temp_dir(args.config.resolve().parent)
             with temporary_digikam_database(config.paths.digikam_db_path, temp_db_dir) as db_copy:
-                images_raw = read_images_from_digikam_db(
-                    db_copy,
-                    config.person.name,
-                    excluded_names=config.person.exclude,
-                    album_root_override=config.paths.digikam_album_root,
-                )
-        else:
-            images_raw = read_images_from_folder(config.paths.input_dir, recursive=config.paths.recursive)
-            if config.person.exclude:
-                # The checking stage owns the face-tag logic, so folder mode needs its own
-                # metadata-only pass here. Photo bytes are never kept on the records.
-                images_raw, dropped_by_exclude = filter_excluded_persons(
-                    images_raw,
-                    config.person.exclude,
-                    read_embedded_xmp=config.metadata.read_embedded_xmp,
-                    read_xmp_sidecars=config.metadata.read_xmp_sidecars,
-                )
-                if dropped_by_exclude:
-                    print(f"Excluded      : {len(dropped_by_exclude)} photos also showing an excluded person")
-                    if args.dry_run:
-                        for path, names in dropped_by_exclude:
-                            print(f"  - {path} | {', '.join(names)}")
-    except (FileNotFoundError, NotADirectoryError) as exc:
-        print(f"Input error: {exc}", file=sys.stderr)
-        return 1
-    except (DigiKamDatabaseError, RuntimeError) as exc:
-        print(f"Database error: {exc}", file=sys.stderr)
-        return 1
-    perf_steps.append(("Reading images", time.perf_counter() - read_t0))
-
-    check_t0 = time.perf_counter()
-    try:
-        result = check_and_process_images(images_raw, config)
-    except FileNotFoundError as exc:
-        print(f"Model error: {exc}", file=sys.stderr)
-        return 1
-    perf_steps.append(("Checking images", time.perf_counter() - check_t0))
-
-    print_summary(result, dry_run=args.dry_run)
-
-    if config.metadata.save_report:
-        report_file = write_report(result, config, dropped_by_exclude)
-        print(f"Report saved to: {report_file}")
-
-    if args.dry_run:
-        print_performance_summary(perf_steps, time.perf_counter() - run_t0)
+                for idx, person_name in enumerate(target_names, start=1):
+                    if len(target_names) > 1:
+                        print(f"\n=== Queue [{idx}/{len(target_names)}]: {person_name} ===")
+                    rc = _run_for_person(
+                        config,
+                        person_name,
+                        args,
+                        db_copy=db_copy,
+                        startup_seconds=startup_seconds if idx == 1 else 0.0,
+                    )
+                    if rc != 0:
+                        return rc
+        except (DigiKamDatabaseError, RuntimeError) as exc:
+            print(f"Database error: {exc}", file=sys.stderr)
+            return 1
         return 0
 
-    if not result.accepted:
-        print("No accepted images remaining after filtering/QA; skipping video rendering.")
-        print_performance_summary(perf_steps, time.perf_counter() - run_t0)
-        return 0
-
-    expected_duration = compute_total_video_duration(
-        len(result.accepted),
-        config.video.seconds_per_photo,
-        config.video.transition,
-        config.video.transition_seconds,
-    )
-    # Build the name once here so the printed path and the written file can never differ.
-    out_path = config.paths.output_dir / build_video_filename(config.person.name, expected_duration, len(result.accepted))
-    print(f"\nRendering {len(result.accepted)} images -> {out_path} ({expected_duration:.2f}s @ {config.video.fps} fps)...")
-    render_timings: dict[str, float] = {}
-    render_t0 = time.perf_counter()
-    try:
-        out_path = create_face_movie(result.accepted, config, output_path=out_path, timings=render_timings)
-    except RuntimeError as exc:
-        print(f"Video error: {exc}", file=sys.stderr)
-        return 1
-
-    if render_timings:
-        preprocess_s = render_timings.get("layers", 0.0) + render_timings.get("canvas", 0.0)
-        encode_s = render_timings.get("encode", 0.0)
-        perf_steps.append(("Pre-processing of the images", preprocess_s))
-        perf_steps.append(("Rendering face movie", encode_s))
-    else:
-        perf_steps.append(("Rendering face movie", time.perf_counter() - render_t0))
-
-    print(f"Video saved to: {out_path}")
-    print_performance_summary(perf_steps, time.perf_counter() - run_t0)
+    for idx, person_name in enumerate(target_names, start=1):
+        if len(target_names) > 1:
+            print(f"\n=== Queue [{idx}/{len(target_names)}]: {person_name} ===")
+        rc = _run_for_person(
+            config,
+            person_name,
+            args,
+            startup_seconds=startup_seconds if idx == 1 else 0.0,
+        )
+        if rc != 0:
+            return rc
     return 0
 
 
